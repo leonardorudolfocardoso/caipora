@@ -1,4 +1,4 @@
-# Janus — initial design
+# Caipora — initial design
 
 ## Thesis
 
@@ -17,7 +17,7 @@ Before implementation, select and record an exact official MCP revision, inspect
 ## Intended V0 architecture
 
 ```text
-MCP client → Janus → fast-server
+MCP client → Caipora → fast-server
                   → unstable-server
 ```
 

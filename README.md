@@ -1,8 +1,8 @@
-# Janus
+# Caipora
 
 A Rust MCP gateway project exploring **what stateless MCP buys gateways and what complexity it moves elsewhere**.
 
-Named for the Roman god of doorways and transitions, Janus investigates routing, async I/O, backpressure, failure isolation, and observability between MCP clients and upstream servers. Statelessness is a hypothesis to investigate, not a claim of universal superiority.
+Named for the forest guardian in Brazilian folklore, Caipora investigates routing, async I/O, backpressure, failure isolation, and observability between MCP clients and upstream servers. Statelessness is a hypothesis to investigate, not a claim of universal superiority.
 
 **Status:** initial scaffold only. The binary prints a status message; it does not listen for or forward requests. No third-party dependencies are installed.
 
