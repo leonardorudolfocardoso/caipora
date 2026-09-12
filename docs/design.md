@@ -8,11 +8,11 @@ Build a production-oriented Rust gateway as an investigation of systems behavior
 
 Self-contained requests may reduce affinity and simplify instance replacement. Application state, authorization context, long-running work, and recovery still need explicit ownership. Compare those costs rather than assuming statelessness wins.
 
-## Protocol assumptions to verify
+## Protocol scope and questions
 
-The originating brief proposed stateless Streamable HTTP and routing metadata such as `Mcp-Method` and `Mcp-Name`. Its claims about a July 2026 revision and SDK support have not been independently verified for this scaffold. They are research inputs, not compatibility guarantees.
+The primary protocol target is the official [MCP 2026-07-28 specification](https://modelcontextprotocol.io/specification/2026-07-28). It defines stateless, self-contained requests for Streamable HTTP. Requests carry protocol metadata and client capabilities in `_meta`; Streamable HTTP may mirror selected metadata such as `Mcp-Method` and `Mcp-Name` into headers for intermediaries. The request body remains authoritative when mirrored metadata disagrees.
 
-Before implementation, select and record an exact official MCP revision, inspect real requests, and verify routing metadata, initialization, session semantics, JSON-RPC errors, JSON responses, and any SSE behavior. Record findings in `protocol-notes.md`. Decide explicitly how discovery, requests without routing metadata, unknown routes, and duplicate tool names should behave.
+The earlier initialization and session based model remains a comparison baseline for the stateful-versus-stateless experiment. It is not the primary compatibility target. Before implementation, inspect real requests for both models and record initialization or discovery, session behavior, routing metadata, JSON-RPC errors, JSON responses, cancellation, and any SSE behavior in `protocol-notes.md`. Decide explicitly how discovery, requests without routing metadata, unknown routes, and duplicate tool names should behave.
 
 ## Intended V0 architecture
 
@@ -55,7 +55,9 @@ After those experiments, investigate per-upstream deadlines, safe retries, circu
 
 ## Stateful versus stateless experiment
 
-Compare session affinity with independent routing only after the basic proxy works. Exercise instance loss, rolling replacement, and load redistribution under equivalent workloads. Identify what the gateway remembers and where application state lives in each model. Measure extra per-request work as well as operational simplifications. Write `experiments/stateful-vs-stateless.md`.
+Compare the session based model with MCP `2026-07-28` under equivalent workloads. The stateful baseline uses session affinity and connection or session scoped initialization; the stateless model independently routes self-contained requests across upstream instances. Exercise instance loss, rolling replacement, and load redistribution.
+
+Measure routing flexibility, load distribution, latency, throughput, gateway memory, in-flight state, retry outcomes after lost responses, and recovery behavior. Identify what the gateway, client, and upstream must remember in each model. Write `experiments/stateful-vs-stateless.md`.
 
 ## Evidence and success criteria
 

@@ -18,6 +18,43 @@ cargo fmt --check
 cargo clippy --offline --all-targets -- -D warnings
 ```
 
+## Wire capture fixture
+
+The minimal MCP server used for protocol investigation can be started with:
+
+```sh
+cargo run --example wire-capture-server
+```
+
+It exposes one deterministic `echo` tool at `http://127.0.0.1:8000/mcp`.
+
+In another terminal, discover the server:
+
+```sh
+curl --include --no-buffer http://127.0.0.1:8000/mcp \
+  -X POST \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: server/discover' \
+  --data-raw '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"caipora-capture","version":"0.1.0"}}}}'
+```
+
+Then call the `echo` tool:
+
+```sh
+curl --include --no-buffer http://127.0.0.1:8000/mcp \
+  -X POST \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/call' \
+  -H 'Mcp-Name: echo' \
+  --data-raw '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"message":"hello from Caipora"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"caipora-capture","version":"0.1.0"}}}}'
+```
+
+The `--include` option displays HTTP headers, and `--no-buffer` displays streamed SSE data immediately.
+
 ## Layout
 
 ```text
