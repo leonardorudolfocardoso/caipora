@@ -23,15 +23,7 @@ MCP client → Caipora → fast-server
 
 Accept MCP over HTTP, read verified routing metadata, select a configured upstream, forward the request, propagate responses and relevant errors, and log the lifecycle. First establish a single-upstream transparent proxy; add routing only after that boundary is understood.
 
-### Module responsibilities
-
-- `gateway`: compose the request lifecycle and policy boundaries.
-- `routing`: select a configured destination; keep transport separate.
-- `upstream`: own outbound connections and later per-upstream limits.
-- `protocol`: isolate MCP-specific metadata and wire semantics.
-- `telemetry`: describe lifecycle events and measurements.
-
-These directories are documentation-only Rust modules initially. Avoid traits, configuration frameworks, and generic abstractions until working traffic establishes a need.
+Avoid traits, configuration frameworks, and generic abstractions until working traffic establishes a need.
 
 ### Technical direction and tradeoffs
 

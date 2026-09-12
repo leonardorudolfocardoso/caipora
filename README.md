@@ -23,11 +23,6 @@ cargo clippy --offline --all-targets -- -D warnings
 ```text
 src/
   main.rs
-  gateway/             Request lifecycle and orchestration
-  routing/             Route selection
-  upstream/            Upstream transport and resource limits
-  protocol/            MCP wire semantics
-  telemetry/           Logs and measurements
 examples/
   fast-server/         Planned predictable upstream
   unstable-server/     Planned controlled failure upstream
