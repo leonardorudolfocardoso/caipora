@@ -31,6 +31,8 @@ Evaluate Tokio with Axum/Hyper for the gateway and the official Rust MCP SDK for
 
 Preserve supported response streaming without unbounded buffering. Distinguish upstream protocol errors from gateway transport failures. Investigate disconnect cancellation and resource release. Avoid logging request bodies or credentials by default.
 
+Bound request bodies against untrusted clients immediately; the client side is the actual trust boundary. A response-size bound belongs with `unstable-server`'s planned `large_response(bytes)` behavior, chosen against a real misbehaving upstream once one exists, rather than guessed ahead of that evidence.
+
 ## V0 non-goals
 
 LLM integration, RAG, embeddings, vector databases, persistent storage, authentication UI, Kubernetes, service discovery, sophisticated retries, circuit breakers, distributed tracing infrastructure, and universal historical MCP compatibility. Deployment and authorization design are separate future decisions.
