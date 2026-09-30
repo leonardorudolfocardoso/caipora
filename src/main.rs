@@ -1,16 +1,16 @@
 use axum::{
+    Router,
     body::Body,
     extract::{Request, State},
     http::{
-        header::{HOST, TRANSFER_ENCODING},
         StatusCode,
+        header::{HOST, TRANSFER_ENCODING},
     },
     response::Response,
     routing::post,
-    Router,
 };
 use hyper_util::{
-    client::legacy::{connect::HttpConnector, Client},
+    client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
 };
 use std::time::Instant;
@@ -60,9 +60,10 @@ async fn handle_mcp(
     let response = headers
         .iter()
         .filter(|(name, _)| *name != TRANSFER_ENCODING)
-        .fold(Response::builder().status(status), |builder, (name, value)| {
-            builder.header(name, value)
-        })
+        .fold(
+            Response::builder().status(status),
+            |builder, (name, value)| builder.header(name, value),
+        )
         .body(Body::new(upstream_resp.into_body()))
         .expect("upstream response is always well-formed");
     Ok(response)

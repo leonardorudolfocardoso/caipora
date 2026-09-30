@@ -61,7 +61,7 @@ The `--include` option displays HTTP headers, and `--no-buffer` displays streame
 src/
   main.rs
 examples/
-  fast-server/         Planned predictable upstream
+  fast-server/         Predictable upstream (echo, add, server_info)
   unstable-server/     Planned controlled failure upstream
 docs/
   design.md            Thesis, boundaries, and milestones

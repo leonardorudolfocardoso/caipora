@@ -39,10 +39,8 @@ LLM integration, RAG, embeddings, vector databases, persistent storage, authenti
 
 ## Controlled upstreams
 
-- `fast-server`: predictable low-latency tools such as `echo`, `add`, and `server_info`.
-- `unstable-server`: controllable `sleep(ms)`, `fail(probability)`, and `large_response(bytes)` behavior. Record seeds and parameters for repeatability.
-
-Both are placeholders in this commit.
+- `fast-server`: predictable low-latency tools such as `echo`, `add`, and `server_info`. Implemented.
+- `unstable-server`: controllable `sleep(ms)`, `fail(probability)`, and `large_response(bytes)` behavior. Record seeds and parameters for repeatability. Still a placeholder.
 
 ## Incremental milestones
 
