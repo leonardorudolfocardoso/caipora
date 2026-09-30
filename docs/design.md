@@ -47,7 +47,7 @@ Both are placeholders in this commit.
 ## Incremental milestones
 
 1. **Wire protocol:** call one minimal server from a client; capture HTTP method, headers, JSON-RPC body, responses, and SSE if applicable. Document what can be determined without body parsing and the exact revision used.
-2. **Transparent proxy:** forward to one upstream. Verify success responses, error propagation, supported streaming, and cancellation/resource cleanup. Log duration and destination.
+2. **Transparent proxy:** forward to one upstream. Verify success responses, error propagation, supported streaming, and cancellation/resource cleanup. Log duration and destination. Cancellation/resource cleanup cannot be observed against `fast-server`'s fixture equivalent (`wire-capture-server`), which responds in microseconds; deliberately deferred until `unstable-server`'s `sleep(ms)` behavior exists at milestone 4, rather than built early as an ad hoc test harness.
 3. **Routing:** add two upstreams and an explicit table. Investigate verified header routing, missing metadata, unknown routes, discovery, and naming collisions. Write `experiments/header-routing.md`.
 4. **Slow upstream:** run mixed healthy and delayed traffic. Measure in-flight requests, memory, latency, connection count, observable task count, and effects on healthy traffic. Write `experiments/slow-upstream.md`.
 5. **Bounded concurrency:** compare a controlled baseline against per-upstream limits. Example trial values are 128 for the fast server and 16 for the unstable server, not tuned defaults. Measure throughput, memory, latency, rejection counts, and isolation. Write `experiments/bounded-concurrency.md`.

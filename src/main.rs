@@ -1,5 +1,5 @@
 use axum::{
-    body::{to_bytes, Body, Bytes},
+    body::Body,
     extract::{Request, State},
     http::{
         header::{HOST, TRANSFER_ENCODING},
@@ -9,33 +9,23 @@ use axum::{
     routing::post,
     Router,
 };
-use http_body_util::{BodyExt, Full};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
 use std::time::Instant;
 
-const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
 const UPSTREAM_URI: &str = "http://127.0.0.1:8000/mcp";
 
-type UpstreamClient = Client<HttpConnector, Full<Bytes>>;
+type UpstreamClient = Client<HttpConnector, Body>;
 
 async fn handle_mcp(
     State(client): State<UpstreamClient>,
     req: Request,
 ) -> Result<Response, StatusCode> {
     let (parts, body) = req.into_parts();
-    let body_bytes = to_bytes(body, MAX_BODY_BYTES)
-        .await
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
 
-    println!(
-        "received {} bytes for {} {}",
-        body_bytes.len(),
-        parts.method,
-        parts.uri
-    );
+    println!("received {} {}", parts.method, parts.uri);
 
     let upstream_req = parts
         .headers
@@ -47,7 +37,7 @@ async fn handle_mcp(
                 .uri(UPSTREAM_URI),
             |builder, (name, value)| builder.header(name, value),
         )
-        .body(Full::new(body_bytes))
+        .body(body)
         .expect("upstream request is always well-formed");
 
     let start = Instant::now();
@@ -59,19 +49,11 @@ async fn handle_mcp(
     let status = upstream_resp.status();
     let headers = upstream_resp.headers().clone();
 
-    let response_bytes = upstream_resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?
-        .to_bytes();
-
     println!(
-        "forwarded {} {} -> {} ({} bytes) in {:?}",
+        "forwarded {} {} -> {} in {:?}",
         parts.method,
         UPSTREAM_URI,
         status,
-        response_bytes.len(),
         start.elapsed()
     );
 
@@ -81,7 +63,7 @@ async fn handle_mcp(
         .fold(Response::builder().status(status), |builder, (name, value)| {
             builder.header(name, value)
         })
-        .body(Body::from(response_bytes))
+        .body(Body::new(upstream_resp.into_body()))
         .expect("upstream response is always well-formed");
     Ok(response)
 }
