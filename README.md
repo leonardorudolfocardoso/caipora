@@ -74,7 +74,7 @@ bench/
 ## Roadmap
 
 - [x] Rust scaffold and initial design
-- [ ] Capture and document one real MCP exchange
+- [x] Capture and document one real MCP exchange
 - [ ] Forward requests to one upstream with lifecycle logs
 - [ ] Route to two upstreams using verified MCP metadata
 - [ ] Measure the effect of a slow upstream
