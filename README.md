@@ -62,7 +62,7 @@ src/
   main.rs
 examples/
   fast-server/         Predictable upstream (echo, add, server_info)
-  unstable-server/     Planned controlled failure upstream
+  unstable-server/     Controlled misbehavior upstream (sleep so far)
 docs/
   design.md            Thesis, boundaries, and milestones
   protocol-notes.md    Wire-protocol investigation checklist
