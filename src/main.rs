@@ -15,9 +15,19 @@ use hyper_util::{
 };
 use std::time::Instant;
 
-const UPSTREAM_URI: &str = "http://127.0.0.1:8000/mcp";
-
 type UpstreamClient = Client<HttpConnector, Body>;
+
+/// Explicit routing table, keyed by tool name. `echo` exists on both
+/// wire-capture-server and fast-server; wire-capture-server wins the
+/// collision, which makes fast-server's own `echo` unreachable through
+/// the gateway (reachable only by calling fast-server directly).
+fn upstream_for(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "echo" => Some("http://127.0.0.1:8000/mcp"),
+        "add" | "server_info" => Some("http://127.0.0.1:8001/mcp"),
+        _ => None,
+    }
+}
 
 async fn handle_mcp(
     State(client): State<UpstreamClient>,
@@ -27,6 +37,13 @@ async fn handle_mcp(
 
     println!("received {} {}", parts.method, parts.uri);
 
+    let upstream_uri = parts
+        .headers
+        .get("mcp-name")
+        .and_then(|value| value.to_str().ok())
+        .and_then(upstream_for)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+
     let upstream_req = parts
         .headers
         .iter()
@@ -34,7 +51,7 @@ async fn handle_mcp(
         .fold(
             axum::http::Request::builder()
                 .method(parts.method.clone())
-                .uri(UPSTREAM_URI),
+                .uri(upstream_uri),
             |builder, (name, value)| builder.header(name, value),
         )
         .body(body)
@@ -52,7 +69,7 @@ async fn handle_mcp(
     println!(
         "forwarded {} {} -> {} in {:?}",
         parts.method,
-        UPSTREAM_URI,
+        upstream_uri,
         status,
         start.elapsed()
     );

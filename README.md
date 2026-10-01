@@ -75,8 +75,8 @@ bench/
 
 - [x] Rust scaffold and initial design
 - [x] Capture and document one real MCP exchange
-- [ ] Forward requests to one upstream with lifecycle logs
-- [ ] Route to two upstreams using verified MCP metadata
+- [x] Forward requests to one upstream with lifecycle logs
+- [x] Route to two upstreams using MCP routing metadata
 - [ ] Measure the effect of a slow upstream
 - [ ] Compare per-upstream limits and backpressure policies
 - [ ] Investigate deadlines, safe retries, and load balancing
