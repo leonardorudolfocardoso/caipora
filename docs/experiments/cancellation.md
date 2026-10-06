@@ -256,5 +256,7 @@ Limitations:
 Next question: the gateway can't force an upstream to stop work, so abandoned
 calls can accumulate on an upstream that doesn't cancel. Whether that
 degrades other routes, and whether a per-upstream limit on in-flight requests
-helps, belongs to the planned `bounded-concurrency.md` and is out of scope
-here.
+helps, are separate questions. The first is the `slow-upstream.md` experiment
+(milestone 4): mixed healthy and delayed traffic, with no limits, measuring
+the effect on healthy routes. The second is `bounded-concurrency.md`
+(milestone 5), which compares that baseline against per-upstream limits.

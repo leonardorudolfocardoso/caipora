@@ -1,6 +1,6 @@
 # Experiments
 
-Completed reports: `header-routing.md` and `slow-upstream.md`. Planned reports: `bounded-concurrency.md`, `backpressure.md`, and `stateful-vs-stateless.md`.
+Completed reports: `header-routing.md` and `cancellation.md`. Planned reports: `slow-upstream.md`, `bounded-concurrency.md`, `backpressure.md`, and `stateful-vs-stateless.md`.
 
 Use this format for each report:
 
