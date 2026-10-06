@@ -16,7 +16,7 @@ Scenarios:
 Raw output goes to `results/<scenario>-<run-id>/` (ignored by Git):
 
 - `healthy.json`, and `slow.json` for `mixed`: `oha` reports, kept separate so slow traffic never hides in healthy percentiles.
-- `samples.csv`: gateway memory (KB) and established connections, once a second. The connection count likely includes `oha`'s own idle keep-alive connections to the gateway (unverified).
+- `samples.csv`: gateway memory (KB) and established connections, once a second, split by peer: `clients_to_gateway`, `gateway_to_fast`, `gateway_to_unstable`. The gateway opens one upstream connection per request, so `gateway_to_unstable` approximates in-flight slow calls. `clients_to_gateway` includes `oha`'s idle keep-alive connections (up to `-c` each), so it reflects load-generator settings more than gateway work. `gateway_to_fast` stays near zero because healthy calls are shorter than the 1s sampling interval.
 - `events.txt`: epoch-second markers (`slow_start`, `healthy_start`, `healthy_end`) to line samples up with phases.
 - `meta.txt`: commit, versions, machine, power source, parameters.
 - each process's log.

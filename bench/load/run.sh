@@ -122,13 +122,20 @@ slow_oha() { # $1 = duration in seconds, remaining args passed to oha
 echo "warm-up (${WARMUP}s, discarded)"
 healthy_oha "$WARMUP" --output-format quiet 2>/dev/null
 
-# Once a second: gateway resident memory (KB) and established connections.
-echo "epoch_s,gateway_rss_kb,gateway_established_conns" > "$OUT/samples.csv"
+# Established gateway connections involving a port. The gateway opens one
+# upstream connection per request, so gateway_to_* approximates in-flight
+# requests to that upstream; clients_to_gateway also counts the load
+# generator's idle keep-alive connections.
+conns_on_port() {
+  lsof -nP -p "$GATEWAY_PID" -a -iTCP:"$1" -sTCP:ESTABLISHED 2>/dev/null | tail -n +2 | wc -l | tr -d ' '
+}
+
+# Once a second: gateway resident memory (KB) and connections by peer.
+echo "epoch_s,gateway_rss_kb,clients_to_gateway,gateway_to_fast,gateway_to_unstable" > "$OUT/samples.csv"
 (
   while true; do
     rss=$(ps -o rss= -p "$GATEWAY_PID" | tr -d ' ')
-    conns=$(lsof -nP -p "$GATEWAY_PID" -a -iTCP -sTCP:ESTABLISHED 2>/dev/null | tail -n +2 | wc -l | tr -d ' ')
-    echo "$(date +%s),$rss,$conns" >> "$OUT/samples.csv"
+    echo "$(date +%s),$rss,$(conns_on_port 8080),$(conns_on_port 8001),$(conns_on_port 8002)" >> "$OUT/samples.csv"
     sleep 1
   done
 ) &
