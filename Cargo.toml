@@ -7,7 +7,9 @@ publish = false
 
 [dependencies]
 axum = "0.8"
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+http-body = "1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 rmcp = { version = "3", features = [
     "server",
     "macros",

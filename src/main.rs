@@ -1,7 +1,7 @@
 use axum::{
     Router,
-    body::Body,
-    extract::{Request, State},
+    body::{Body, Bytes},
+    extract::Request,
     http::{
         StatusCode,
         header::{HOST, TRANSFER_ENCODING},
@@ -9,13 +9,51 @@ use axum::{
     response::Response,
     routing::post,
 };
-use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
+use http_body::{Body as HttpBody, Frame};
+use hyper_util::rt::TokioIo;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::Instant,
 };
-use std::time::Instant;
+use tokio::net::TcpStream;
 
-type UpstreamClient = Client<HttpConnector, Body>;
+/// Aborts the background task actually driving the upstream connection when
+/// dropped - whether that's because the exchange finished normally, or
+/// because the original client disconnected and nobody needs this anymore.
+/// `.abort()` on an already-finished task is a harmless no-op either way.
+struct ConnGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Wraps the upstream response body together with the guard that keeps its
+/// connection alive, so the connection is torn down exactly when nothing is
+/// polling this body anymore - whether that's normal completion or the
+/// original client disconnecting mid-stream.
+struct CancelOnDrop<B> {
+    inner: B,
+    _guard: ConnGuard,
+}
+
+impl<B> HttpBody for CancelOnDrop<B>
+where
+    B: HttpBody<Data = Bytes> + Unpin,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_frame(cx)
+    }
+}
 
 /// Explicit routing table, keyed by tool name. `echo` exists on both
 /// wire-capture-server and fast-server; wire-capture-server wins the
@@ -25,14 +63,12 @@ fn upstream_for(tool_name: &str) -> Option<&'static str> {
     match tool_name {
         "echo" => Some("http://127.0.0.1:8000/mcp"),
         "add" | "server_info" => Some("http://127.0.0.1:8001/mcp"),
+        "sleep" => Some("http://127.0.0.1:8002/mcp"),
         _ => None,
     }
 }
 
-async fn handle_mcp(
-    State(client): State<UpstreamClient>,
-    req: Request,
-) -> Result<Response, StatusCode> {
+async fn handle_mcp(req: Request) -> Result<Response, StatusCode> {
     let (parts, body) = req.into_parts();
 
     println!("received {} {}", parts.method, parts.uri);
@@ -57,9 +93,28 @@ async fn handle_mcp(
         .body(body)
         .expect("upstream request is always well-formed");
 
+    let uri: axum::http::Uri = upstream_uri.parse().expect("upstream URI is valid");
+    let host = uri.host().expect("upstream URI has a host");
+    let port = uri.port_u16().unwrap_or(80);
+
+    let stream = TcpStream::connect((host, port))
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    // Lives as a local for now, covering disconnect while we wait below for
+    // the response; moved into the response body further down, covering
+    // disconnect during response streaming instead.
+    let guard = ConnGuard(tokio::spawn(async move {
+        let _ = conn.await;
+    }));
+
     let start = Instant::now();
-    let upstream_resp = client
-        .request(upstream_req)
+    let upstream_resp = sender
+        .send_request(upstream_req)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
 
@@ -74,6 +129,11 @@ async fn handle_mcp(
         start.elapsed()
     );
 
+    let response_body = CancelOnDrop {
+        inner: upstream_resp.into_body(),
+        _guard: guard,
+    };
+
     let response = headers
         .iter()
         .filter(|(name, _)| *name != TRANSFER_ENCODING)
@@ -81,17 +141,14 @@ async fn handle_mcp(
             Response::builder().status(status),
             |builder, (name, value)| builder.header(name, value),
         )
-        .body(Body::new(upstream_resp.into_body()))
+        .body(Body::new(response_body))
         .expect("upstream response is always well-formed");
     Ok(response)
 }
 
 #[tokio::main]
 async fn main() {
-    let client: UpstreamClient = Client::builder(TokioExecutor::new()).build_http();
-    let app = Router::new()
-        .route("/mcp", post(handle_mcp))
-        .with_state(client);
+    let app = Router::new().route("/mcp", post(handle_mcp));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
         .await

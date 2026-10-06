@@ -18,7 +18,9 @@ struct UnstableServer;
 impl UnstableServer {
     #[tool(description = "Sleep for the given number of milliseconds, then respond")]
     async fn sleep(&self, Parameters(SleepRequest { ms }): Parameters<SleepRequest>) -> String {
+        println!("sleep: starting {ms}ms");
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        println!("sleep: finished {ms}ms");
         format!("slept {ms}ms")
     }
 }
