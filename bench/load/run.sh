@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # One load scenario run. Usage: bench/load/run.sh <scenario> <run-id>
-# Scenarios: baseline (healthy traffic only).
+# Scenarios:
+#   baseline  healthy traffic only
+#   mixed     healthy traffic plus slow `sleep` calls that clients wait for
 # Raw output goes to bench/load/results/<scenario>-<run-id>/ (ignored by Git).
 set -euo pipefail
 
@@ -14,12 +16,20 @@ CONNECTIONS=${CONNECTIONS:-10}
 WARMUP=${WARMUP:-5}                 # seconds, discarded
 DURATION=${DURATION:-30}            # seconds, measured
 
+# Mixed scenario only. The slow load starts SLOW_LEAD seconds before the
+# healthy measurement so slow calls are already piled up when it begins.
+SLOW_RATE=${SLOW_RATE:-10}                 # requests/s of `sleep`
+SLOW_MS=${SLOW_MS:-5000}                   # sleep duration per call
+SLOW_CONNECTIONS=${SLOW_CONNECTIONS:-100}  # must exceed SLOW_RATE * SLOW_MS / 1000
+SLOW_LEAD=${SLOW_LEAD:-5}                  # seconds
+
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT="$ROOT/bench/load/results/$SCENARIO-$RUN_ID"
 GATEWAY=http://127.0.0.1:8080/mcp
 
 case "$SCENARIO" in
-  baseline) ;;
+  baseline) MIXED=0 ;;
+  mixed) MIXED=1 ;;
   *) echo "unknown scenario: $SCENARIO" >&2; exit 1 ;;
 esac
 
@@ -59,6 +69,12 @@ trap cleanup EXIT
   echo "connections: $CONNECTIONS"
   echo "warmup: ${WARMUP}s"
   echo "duration: ${DURATION}s"
+  if [ "$MIXED" -eq 1 ]; then
+    echo "slow_rate: $SLOW_RATE/s"
+    echo "slow_ms: $SLOW_MS"
+    echo "slow_connections: $SLOW_CONNECTIONS"
+    echo "slow_lead: ${SLOW_LEAD}s"
+  fi
 } > "$OUT/meta.txt"
 
 for server in wire-capture-server fast-server unstable-server; do
@@ -91,6 +107,18 @@ healthy_oha() { # $1 = duration in seconds, remaining args passed to oha
     -d "$ADD_BODY" "$@" "$GATEWAY"
 }
 
+# Slow clients: `sleep` routed to unstable-server, each waiting for its reply.
+SLOW_BODY='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sleep","arguments":{"ms":'"$SLOW_MS"'},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"oha","version":"0.1.0"}}}}'
+
+slow_oha() { # $1 = duration in seconds, remaining args passed to oha
+  local secs=$1; shift
+  oha --no-tui -q "$SLOW_RATE" -z "${secs}s" -c "$SLOW_CONNECTIONS" -w --latency-correction \
+    -m POST -T application/json \
+    -H 'Accept: application/json, text/event-stream' \
+    -H 'MCP-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/call' -H 'Mcp-Name: sleep' \
+    -d "$SLOW_BODY" "$@" "$GATEWAY"
+}
+
 echo "warm-up (${WARMUP}s, discarded)"
 healthy_oha "$WARMUP" --output-format quiet 2>/dev/null
 
@@ -105,10 +133,31 @@ echo "epoch_s,gateway_rss_kb,gateway_established_conns" > "$OUT/samples.csv"
   done
 ) &
 SAMPLER_PID=$!
+disown "$SAMPLER_PID"  # keeps bash from printing "Terminated" when we kill it
 PIDS+=($SAMPLER_PID)
 
+# Epoch-second markers, to line samples.csv up with the phases of the run.
+event() { echo "$1 $(date +%s)" >> "$OUT/events.txt"; }
+
+if [ "$MIXED" -eq 1 ]; then
+  echo "slow load starts; ${SLOW_LEAD}s lead before measuring"
+  event slow_start
+  # -w makes oha wait for in-flight calls at the end, so the slow run outlives
+  # the healthy one by up to SLOW_MS; we wait for it below.
+  slow_oha "$((SLOW_LEAD + DURATION))" --output-format json -o "$OUT/slow.json" 2>/dev/null &
+  SLOW_PID=$!
+  PIDS+=($SLOW_PID)
+  sleep "$SLOW_LEAD"
+fi
+
 echo "measuring (${DURATION}s)"
+event healthy_start
 healthy_oha "$DURATION" --output-format json -o "$OUT/healthy.json" 2>/dev/null
+event healthy_end
 
 kill "$SAMPLER_PID" 2>/dev/null || true
+if [ "$MIXED" -eq 1 ]; then
+  echo "waiting for in-flight slow calls to finish"
+  wait "$SLOW_PID"
+fi
 echo "done: $OUT"
