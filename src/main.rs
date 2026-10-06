@@ -97,13 +97,17 @@ async fn handle_mcp(req: Request) -> Result<Response, StatusCode> {
     let host = uri.host().expect("upstream URI has a host");
     let port = uri.port_u16().unwrap_or(80);
 
-    let stream = TcpStream::connect((host, port))
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let stream = TcpStream::connect((host, port)).await.map_err(|e| {
+        println!("connect to {upstream_uri} failed: {e}");
+        StatusCode::BAD_GATEWAY
+    })?;
 
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|e| {
+            println!("handshake with {upstream_uri} failed: {e}");
+            StatusCode::BAD_GATEWAY
+        })?;
 
     // Lives as a local for now, covering disconnect while we wait below for
     // the response; moved into the response body further down, covering
@@ -113,10 +117,10 @@ async fn handle_mcp(req: Request) -> Result<Response, StatusCode> {
     }));
 
     let start = Instant::now();
-    let upstream_resp = sender
-        .send_request(upstream_req)
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let upstream_resp = sender.send_request(upstream_req).await.map_err(|e| {
+        println!("request to {upstream_uri} failed: {e}");
+        StatusCode::BAD_GATEWAY
+    })?;
 
     let status = upstream_resp.status();
     let headers = upstream_resp.headers().clone();
