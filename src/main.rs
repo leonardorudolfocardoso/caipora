@@ -8,6 +8,7 @@ use axum::{
     },
     response::Response,
     routing::post,
+    serve::ListenerExt,
 };
 use http_body::{Body as HttpBody, Frame};
 use hyper_util::rt::TokioIo;
@@ -156,7 +157,12 @@ async fn main() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
         .await
-        .expect("failed to bind 127.0.0.1:8080");
+        .expect("failed to bind 127.0.0.1:8080")
+        .tap_io(|stream| {
+            if let Err(e) = stream.set_nodelay(true) {
+                println!("set_nodelay on client connection failed: {e}");
+            }
+        });
 
     println!("Caipora gateway listening on http://127.0.0.1:8080/mcp");
     axum::serve(listener, app).await.expect("server error");
