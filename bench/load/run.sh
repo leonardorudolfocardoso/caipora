@@ -4,6 +4,8 @@
 #   baseline  healthy traffic only
 #   mixed     healthy traffic plus slow `sleep` calls that clients wait for
 # Raw output goes to bench/load/results/<scenario>-<run-id>/ (ignored by Git).
+# Runs on macOS (from a checkout) and on Linux inside the bench container; set
+# NO_BUILD=1 BIN_DIR=/usr/local/bin RESULTS_DIR=<dir> GIT_REV=<rev> there.
 set -euo pipefail
 
 SCENARIO=${1:?usage: run.sh <scenario> <run-id>}
@@ -24,8 +26,22 @@ SLOW_CONNECTIONS=${SLOW_CONNECTIONS:-100}  # must exceed SLOW_RATE * SLOW_MS / 1
 SLOW_LEAD=${SLOW_LEAD:-5}                  # seconds
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-OUT="$ROOT/bench/load/results/$SCENARIO-$RUN_ID"
+RESULTS_DIR=${RESULTS_DIR:-$ROOT/bench/load/results}
+OUT="$RESULTS_DIR/$SCENARIO-$RUN_ID"
 GATEWAY=http://127.0.0.1:8080/mcp
+LINUX=0; [ "$(uname)" = Linux ] && LINUX=1
+NO_BUILD=${NO_BUILD:-0}
+BIN_DIR=${BIN_DIR:-$ROOT/target/release}      # gateway binary
+EXAMPLES_DIR=${EXAMPLES_DIR:-$BIN_DIR/examples}  # upstream server binaries
+
+
+listening() { # is anything listening on port $1?
+  if [ "$LINUX" -eq 1 ]; then
+    ss -Hltn "sport = :$1" | grep -q .
+  else
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
+  fi
+}
 
 case "$SCENARIO" in
   baseline) MIXED=0 ;;
@@ -34,15 +50,17 @@ case "$SCENARIO" in
 esac
 
 for port in 8000 8001 8002 8080; do
-  if lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1; then
+  if listening "$port"; then
     echo "port $port is already in use; stop whatever is listening first" >&2
     exit 1
   fi
 done
 
 cd "$ROOT"
-cargo build --release --offline --examples
-cargo build --release --offline
+if [ "$NO_BUILD" != 1 ]; then
+  cargo build --release --offline --examples
+  cargo build --release --offline
+fi
 
 mkdir -p "$OUT"
 
@@ -59,12 +77,26 @@ trap cleanup EXIT
   echo "scenario: $SCENARIO"
   echo "run: $RUN_ID"
   echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "commit: $(git rev-parse HEAD)"
-  echo "dirty: $(git status --porcelain | wc -l | tr -d ' ') changed files"
-  echo "rustc: $(rustc --version)"
+  if [ -n "${GIT_REV:-}" ]; then
+    echo "commit: $GIT_REV"
+  else
+    echo "commit: $(git rev-parse HEAD)"
+    echo "dirty: $(git status --porcelain | wc -l | tr -d ' ') changed files"
+  fi
+  command -v rustc >/dev/null && echo "rustc: $(rustc --version)"
   echo "oha: $(oha --version)"
-  echo "machine: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
-  echo "power: $(pmset -g batt | head -1)"
+  if [ "$LINUX" -eq 1 ]; then
+    echo "machine: $(uname -sr), $(nproc) cpus visible, $(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1048576 )) GB visible"
+    echo "cgroup cpu.max: $(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo n/a)"
+    echo "cgroup memory.max: $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
+    echo "ip_local_port_range: $(cat /proc/sys/net/ipv4/ip_local_port_range)"
+    echo "tcp_tw_reuse: $(cat /proc/sys/net/ipv4/tcp_tw_reuse)"
+    echo "tcp_fin_timeout: $(cat /proc/sys/net/ipv4/tcp_fin_timeout)"
+    echo "nofile: $(ulimit -n)"
+  else
+    echo "machine: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
+    echo "power: $(pmset -g batt | head -1)"
+  fi
   echo "healthy_rate: $HEALTHY_RATE/s"
   echo "connections: $CONNECTIONS"
   echo "warmup: ${WARMUP}s"
@@ -78,17 +110,17 @@ trap cleanup EXIT
 } > "$OUT/meta.txt"
 
 for server in wire-capture-server fast-server unstable-server; do
-  target/release/examples/$server > "$OUT/$server.log" 2>&1 &
+  "$EXAMPLES_DIR/$server" > "$OUT/$server.log" 2>&1 &
   PIDS+=($!)
 done
-target/release/caipora > "$OUT/gateway.log" 2>&1 &
+"$BIN_DIR/caipora" > "$OUT/gateway.log" 2>&1 &
 GATEWAY_PID=$!
 PIDS+=($GATEWAY_PID)
 
 for _ in $(seq 1 50); do
   up=0
   for port in 8000 8001 8002 8080; do
-    lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1 && up=$((up + 1))
+    listening "$port" && up=$((up + 1))
   done
   [ "$up" -eq 4 ] && break
   sleep 0.1
@@ -126,15 +158,31 @@ healthy_oha "$WARMUP" --output-format quiet 2>/dev/null
 # upstream connection per request, so gateway_to_* approximates in-flight
 # requests to that upstream; clients_to_gateway also counts the load
 # generator's idle keep-alive connections.
+# On Linux every connection is on loopback inside one namespace, so count the
+# gateway's own end: server-side sockets (sport 8080) for clients, client-side
+# sockets (dport) for upstreams.
 conns_on_port() {
-  lsof -nP -p "$GATEWAY_PID" -a -iTCP:"$1" -sTCP:ESTABLISHED 2>/dev/null | tail -n +2 | wc -l | tr -d ' '
+  if [ "$LINUX" -eq 1 ]; then
+    if [ "$1" = 8080 ]; then q="sport = :8080"; else q="dport = :$1"; fi
+    ss -Htn state established "( $q )" | wc -l | tr -d ' '
+  else
+    lsof -nP -p "$GATEWAY_PID" -a -iTCP:"$1" -sTCP:ESTABLISHED 2>/dev/null | tail -n +2 | wc -l | tr -d ' '
+  fi
+}
+
+gateway_rss_kb() {
+  if [ "$LINUX" -eq 1 ]; then
+    awk '/VmRSS/{print $2}' "/proc/$GATEWAY_PID/status"
+  else
+    ps -o rss= -p "$GATEWAY_PID" | tr -d ' '
+  fi
 }
 
 # Once a second: gateway resident memory (KB) and connections by peer.
 echo "epoch_s,gateway_rss_kb,clients_to_gateway,gateway_to_fast,gateway_to_unstable" > "$OUT/samples.csv"
 (
   while true; do
-    rss=$(ps -o rss= -p "$GATEWAY_PID" | tr -d ' ')
+    rss=$(gateway_rss_kb)
     echo "$(date +%s),$rss,$(conns_on_port 8080),$(conns_on_port 8001),$(conns_on_port 8002)" >> "$OUT/samples.csv"
     sleep 1
   done
