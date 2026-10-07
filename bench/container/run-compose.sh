@@ -17,7 +17,9 @@ DIR="$ROOT/bench/load/results/$SCENARIO-$RUN_ID"
 c() { docker compose -f "$HERE/compose.yaml" "$@"; }
 
 IMAGE=${BENCH_IMAGE:-caipora-bench:fixed}
-GIT_REV=${GIT_REV:-$(docker image inspect "$IMAGE" --format '{{index .Config.Labels "caipora.git-rev"}}' 2>/dev/null || true)}
+# Inspect by image ID: `docker image inspect <tag>` fails intermittently here.
+IMAGE_ID=$(docker images -q "$IMAGE" | head -1)
+GIT_REV=${GIT_REV:-$(docker image inspect "$IMAGE_ID" --format '{{index .Config.Labels "caipora.git-rev"}}' 2>/dev/null || true)}
 GIT_REV=${GIT_REV:-unknown}
 
 # Forward only the parameters that are set.
@@ -53,5 +55,9 @@ done
     echo "$svc memory.max: $(c exec -T "$svc" cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
   done
   echo "layout: compose (separate services, shared network namespace)"
+  echo "image: $IMAGE ($IMAGE_ID)"
+  echo "scripts commit: $(git -C "$ROOT" rev-parse HEAD)"
+  echo "dirty: $(git -C "$ROOT" status --porcelain -- bench src examples Cargo.toml Cargo.lock | wc -l | tr -d ' ') changed files in code paths"
+  echo "gateway threads: $(c exec -T runner awk '/^Threads/{print $2}' /proc/1/status 2>/dev/null || echo n/a)"
 } >> "$DIR/meta.txt"
 echo "done: $DIR"
