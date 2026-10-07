@@ -178,12 +178,44 @@ gateway_rss_kb() {
   fi
 }
 
+# CPU (Linux only): gateway and oha as % of one core (can exceed 100), and the
+# whole machine as % of all CPUs, from /proc deltas between samples.
+HZ=$(getconf CLK_TCK 2>/dev/null || echo 100)
+proc_ticks() { # utime+stime of pid $1, in clock ticks
+  awk '{sub(/^.*\) /, ""); print $12 + $13}' "/proc/$1/stat" 2>/dev/null || echo 0
+}
+oha_ticks() { # summed over every oha process
+  local t=0 d
+  for d in /proc/[0-9]*; do
+    if [ "$(cat "$d/comm" 2>/dev/null)" = oha ]; then t=$((t + $(proc_ticks "${d#/proc/}"))); fi
+  done
+  echo "$t"
+}
+sys_ticks() { # "busy total" in clock ticks across all CPUs
+  awk '/^cpu /{b=$2+$3+$4+$7+$8+$9; print b, b+$5+$6}' /proc/stat
+}
+
 # Once a second: gateway resident memory (KB) and connections by peer.
-echo "epoch_s,gateway_rss_kb,clients_to_gateway,gateway_to_fast,gateway_to_unstable" > "$OUT/samples.csv"
+if [ "$LINUX" -eq 1 ]; then
+  echo "epoch_s,gateway_rss_kb,clients_to_gateway,gateway_to_fast,gateway_to_unstable,gateway_cpu_pct,oha_cpu_pct,system_cpu_pct" > "$OUT/samples.csv"
+else
+  echo "epoch_s,gateway_rss_kb,clients_to_gateway,gateway_to_fast,gateway_to_unstable" > "$OUT/samples.csv"
+fi
 (
+  if [ "$LINUX" -eq 1 ]; then
+    pg=$(proc_ticks "$GATEWAY_PID"); po=$(oha_ticks); read -r pb pt <<< "$(sys_ticks)"; pn=$EPOCHREALTIME
+  fi
   while true; do
     rss=$(gateway_rss_kb)
-    echo "$(date +%s),$rss,$(conns_on_port 8080),$(conns_on_port 8001),$(conns_on_port 8002)" >> "$OUT/samples.csv"
+    row="$(date +%s),$rss,$(conns_on_port 8080),$(conns_on_port 8001),$(conns_on_port 8002)"
+    if [ "$LINUX" -eq 1 ]; then
+      g=$(proc_ticks "$GATEWAY_PID"); o=$(oha_ticks); read -r b t <<< "$(sys_ticks)"; now=$EPOCHREALTIME
+      row="$row$(awk -v dg=$((g - pg)) -v dop=$((o - po)) -v db=$((b - pb)) -v dtt=$((t - pt)) \
+        -v dt="$(awk -v a="$now" -v b="$pn" 'BEGIN{print a - b}')" -v hz="$HZ" \
+        'BEGIN{ if (dt < 0.2 || dtt == 0) printf ",,,"; else printf ",%.0f,%.0f,%.0f", dg/hz/dt*100, dop/hz/dt*100, db/dtt*100 }')"
+      pg=$g; po=$o; pb=$b; pt=$t; pn=$now
+    fi
+    echo "$row" >> "$OUT/samples.csv"
     sleep 1
   done
 ) &
