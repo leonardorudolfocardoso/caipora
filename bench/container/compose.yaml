@@ -1,0 +1,54 @@
+# Multi-service layout for the bench: the gateway, each upstream server and the
+# load runner are separate containers, so CPU and memory can be capped (and
+# read with `docker stats`) per service. Everything shares the gateway's
+# network namespace, so the hardcoded 127.0.0.1 addresses keep working; the
+# runner also shares its process namespace so it can sample the gateway.
+#
+#   docker compose -f bench/container/compose.yaml up -d
+#   docker compose -f bench/container/compose.yaml exec runner <command>
+#   docker compose -f bench/container/compose.yaml down
+#
+# BENCH_IMAGE is an image built from bench/container/Dockerfile.
+name: caipora-bench
+
+# Images are built locally, never pulled (compose would otherwise try a
+# registry lookup for the local-only tag).
+x-bench: &bench
+  image: ${BENCH_IMAGE:-caipora-bench:fixed}
+  pull_policy: never
+
+services:
+  gateway:
+    <<: *bench
+    command: ["caipora"]
+    # Caps for the gateway alone; 0 means no limit. Set GATEWAY_CPUS (e.g. 2)
+    # and GATEWAY_MEM (e.g. 512m) in the environment of run-compose.sh.
+    cpus: ${GATEWAY_CPUS:-0}
+    mem_limit: ${GATEWAY_MEM:-0}
+
+  wire-capture:
+    <<: *bench
+    command: ["wire-capture-server"]
+    network_mode: "service:gateway"
+    depends_on: [gateway]
+
+  fast:
+    <<: *bench
+    command: ["fast-server"]
+    network_mode: "service:gateway"
+    depends_on: [gateway]
+
+  unstable:
+    <<: *bench
+    command: ["unstable-server"]
+    network_mode: "service:gateway"
+    depends_on: [gateway]
+
+  runner:
+    <<: *bench
+    command: ["sleep", "infinity"]
+    network_mode: "service:gateway"
+    pid: "service:gateway"
+    depends_on: [gateway]
+    volumes:
+      - ../load:/bench

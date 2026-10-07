@@ -6,6 +6,9 @@
 # Raw output goes to bench/load/results/<scenario>-<run-id>/ (ignored by Git).
 # Runs on macOS (from a checkout) and on Linux inside the bench container; set
 # NO_BUILD=1 BIN_DIR=/usr/local/bin RESULTS_DIR=<dir> GIT_REV=<rev> there.
+# With EXTERNAL=1 the gateway and servers are already running as separate
+# services (bench/container/compose.yaml, via run-compose.sh): this script then
+# only finds the gateway process, waits for the ports and drives the load.
 set -euo pipefail
 
 SCENARIO=${1:?usage: run.sh <scenario> <run-id>}
@@ -31,6 +34,7 @@ OUT="$RESULTS_DIR/$SCENARIO-$RUN_ID"
 GATEWAY=http://127.0.0.1:8080/mcp
 LINUX=0; [ "$(uname)" = Linux ] && LINUX=1
 NO_BUILD=${NO_BUILD:-0}
+EXTERNAL=${EXTERNAL:-0}
 BIN_DIR=${BIN_DIR:-$ROOT/target/release}      # gateway binary
 EXAMPLES_DIR=${EXAMPLES_DIR:-$BIN_DIR/examples}  # upstream server binaries
 
@@ -49,15 +53,17 @@ case "$SCENARIO" in
   *) echo "unknown scenario: $SCENARIO" >&2; exit 1 ;;
 esac
 
-for port in 8000 8001 8002 8080; do
-  if listening "$port"; then
-    echo "port $port is already in use; stop whatever is listening first" >&2
-    exit 1
-  fi
-done
+if [ "$EXTERNAL" != 1 ]; then
+  for port in 8000 8001 8002 8080; do
+    if listening "$port"; then
+      echo "port $port is already in use; stop whatever is listening first" >&2
+      exit 1
+    fi
+  done
+fi
 
 cd "$ROOT"
-if [ "$NO_BUILD" != 1 ]; then
+if [ "$NO_BUILD" != 1 ] && [ "$EXTERNAL" != 1 ]; then
   cargo build --release --offline --examples
   cargo build --release --offline
 fi
@@ -87,8 +93,9 @@ trap cleanup EXIT
   echo "oha: $(oha --version)"
   if [ "$LINUX" -eq 1 ]; then
     echo "machine: $(uname -sr), $(nproc) cpus visible, $(( $(awk '/MemTotal/{print $2}' /proc/meminfo) / 1048576 )) GB visible"
-    echo "cgroup cpu.max: $(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo n/a)"
-    echo "cgroup memory.max: $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
+    label="cgroup"; [ "$EXTERNAL" -eq 1 ] && label="runner cgroup"
+    echo "$label cpu.max: $(cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo n/a)"
+    echo "$label memory.max: $(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo n/a)"
     echo "ip_local_port_range: $(cat /proc/sys/net/ipv4/ip_local_port_range)"
     echo "tcp_tw_reuse: $(cat /proc/sys/net/ipv4/tcp_tw_reuse)"
     echo "tcp_fin_timeout: $(cat /proc/sys/net/ipv4/tcp_fin_timeout)"
@@ -109,13 +116,26 @@ trap cleanup EXIT
   fi
 } > "$OUT/meta.txt"
 
-for server in wire-capture-server fast-server unstable-server; do
-  "$EXAMPLES_DIR/$server" > "$OUT/$server.log" 2>&1 &
-  PIDS+=($!)
-done
-"$BIN_DIR/caipora" > "$OUT/gateway.log" 2>&1 &
-GATEWAY_PID=$!
-PIDS+=($GATEWAY_PID)
+if [ "$EXTERNAL" -eq 1 ]; then
+  # Shared process namespace: the gateway is visible under /proc.
+  GATEWAY_PID=
+  for _ in $(seq 1 50); do
+    for d in /proc/[0-9]*; do
+      if [ "$(cat "$d/comm" 2>/dev/null)" = caipora ]; then GATEWAY_PID=${d#/proc/}; break; fi
+    done
+    [ -n "$GATEWAY_PID" ] && break
+    sleep 0.1
+  done
+  [ -n "$GATEWAY_PID" ] || { echo "gateway process not visible; is the runner in its process namespace?" >&2; exit 1; }
+else
+  for server in wire-capture-server fast-server unstable-server; do
+    "$EXAMPLES_DIR/$server" > "$OUT/$server.log" 2>&1 &
+    PIDS+=($!)
+  done
+  "$BIN_DIR/caipora" > "$OUT/gateway.log" 2>&1 &
+  GATEWAY_PID=$!
+  PIDS+=($GATEWAY_PID)
+fi
 
 for _ in $(seq 1 50); do
   up=0
