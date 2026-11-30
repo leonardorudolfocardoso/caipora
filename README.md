@@ -4,7 +4,7 @@ A Rust MCP gateway project exploring **what stateless MCP buys gateways and what
 
 Named for the forest guardian in Brazilian folklore, Caipora investigates routing, async I/O, backpressure, failure isolation, and observability between MCP clients and upstream servers. Statelessness is a hypothesis to investigate, not a claim of universal superiority.
 
-**Status:** initial scaffold only. The binary prints a status message; it does not listen for or forward requests. No third-party dependencies are installed.
+**Status:** working streaming HTTP/1.1 prototype. The gateway listens on `http://127.0.0.1:8080/mcp`, routes by `Mcp-Name` header across local upstreams, and propagates client disconnects on a per-request upstream connection. Concurrency limits and backpressure are not implemented yet.
 
 ## Get started
 
@@ -66,9 +66,10 @@ examples/
 docs/
   design.md            Thesis, boundaries, and milestones
   protocol-notes.md    Wire-protocol investigation checklist
-  experiments/         Experiment method and future results
+  experiments/         Experiment method and completed reports
 bench/
-  load/                Planned reproducible load workloads
+  load/                Reproducible oha load workloads
+  container/           Linux container and Compose bench layouts
 ```
 
 ## Roadmap
@@ -77,9 +78,9 @@ bench/
 - [x] Capture and document one real MCP exchange
 - [x] Forward requests to one upstream with lifecycle logs
 - [x] Route to two upstreams using MCP routing metadata
-- [ ] Measure the effect of a slow upstream
+- [x] Measure the effect of a slow upstream
 - [ ] Compare per-upstream limits and backpressure policies
 - [ ] Investigate deadlines, safe retries, and load balancing
 - [ ] Compare stateful affinity with stateless routing
 
-See [the design](docs/design.md) for scope and [experiments](docs/experiments/README.md) for the evidence format. Protocol revision and header semantics must be verified before implementation; this scaffold claims no MCP compatibility yet.
+See [the design](docs/design.md) for scope and [experiments](docs/experiments/README.md) for the evidence format. This is an experimental gateway, not a production service, and claims no general MCP compatibility.
