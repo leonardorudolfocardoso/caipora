@@ -35,17 +35,19 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Wraps the upstream response body together with the guard that keeps its
-/// connection alive, so the connection is torn down exactly when nothing is
-/// polling this body anymore - whether that's normal completion or the
-/// original client disconnecting mid-stream.
-struct CancelOnDrop<B> {
+/// Wraps the upstream response body together with the per-request resources
+/// that must outlive `handle_mcp`: the connection guard (`_guard`) and the
+/// admitted upstream slot (`_slot`). Fields drop in declaration order, so the
+/// body drops first, the upstream connection task is aborted next, and the
+/// upstream slot is released last — whether the response finished normally
+/// or the client disconnected mid-stream.
+struct UpstreamBody<B> {
     inner: B,
     _guard: ConnGuard,
-    _permit: Option<OwnedSemaphorePermit>,
+    _slot: UpstreamSlot,
 }
 
-impl<B> HttpBody for CancelOnDrop<B>
+impl<B> HttpBody for UpstreamBody<B>
 where
     B: HttpBody<Data = Bytes> + Unpin,
 {
@@ -61,6 +63,16 @@ where
     }
 }
 
+/// Represents an admitted in-flight request slot on an upstream.
+/// Dropping it releases the underlying concurrency permit, if bounded.
+#[derive(Debug)]
+struct UpstreamSlot {
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ConcurrencyLimitReached;
+
 #[derive(Clone)]
 struct Upstream {
     name: &'static str,
@@ -69,19 +81,17 @@ struct Upstream {
 }
 
 impl Upstream {
-    fn try_acquire(&self) -> Result<Option<OwnedSemaphorePermit>, StatusCode> {
-        self.limit
+    fn try_admit(&self) -> Result<UpstreamSlot, ConcurrencyLimitReached> {
+        let permit = self
+            .limit
             .as_ref()
             .map(|sem| {
-                sem.clone().try_acquire_owned().map_err(|_| {
-                    println!(
-                        "rejected {} ({}): concurrency limit reached",
-                        self.name, self.uri
-                    );
-                    StatusCode::SERVICE_UNAVAILABLE
-                })
+                sem.clone()
+                    .try_acquire_owned()
+                    .map_err(|_| ConcurrencyLimitReached)
             })
-            .transpose()
+            .transpose()?;
+        Ok(UpstreamSlot { _permit: permit })
     }
 }
 
@@ -169,7 +179,13 @@ async fn handle_mcp(State(state): State<AppState>, req: Request) -> Result<Respo
         .find(|upstream| upstream.name == mcp_name)
         .ok_or(StatusCode::BAD_REQUEST)?;
 
-    let perm = upstream.try_acquire()?;
+    let slot = upstream.try_admit().map_err(|_| {
+        println!(
+            "rejected {} ({}): concurrency limit reached",
+            upstream.name, upstream.uri
+        );
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
 
     let upstream_req = parts
         .headers
@@ -224,10 +240,10 @@ async fn handle_mcp(State(state): State<AppState>, req: Request) -> Result<Respo
         start.elapsed()
     );
 
-    let response_body = CancelOnDrop {
+    let response_body = UpstreamBody {
         inner: upstream_resp.into_body(),
         _guard: guard,
-        _permit: perm,
+        _slot: slot,
     };
 
     let response = headers
@@ -288,13 +304,16 @@ mod tests {
     }
 
     #[test]
-    fn unbounded_upstream_always_acquires_none() {
+    fn unbounded_upstream_admits_without_limit() {
         let upstream = Upstream {
             name: "sleep",
             uri: "http://127.0.0.1:8002/mcp",
             limit: None,
         };
-        assert!(upstream.try_acquire().unwrap().is_none());
+        let first = upstream.try_admit();
+        let second = upstream.try_admit();
+        assert!(first.is_ok());
+        assert!(second.is_ok());
     }
 
     #[test]
@@ -311,15 +330,14 @@ mod tests {
             limit: shared,
         };
 
-        let permit = add.try_acquire().unwrap();
-        assert!(permit.is_some());
+        let slot = add.try_admit().unwrap();
         // Both tools target fast-server and share the same semaphore.
         assert_eq!(
-            server_info.try_acquire().unwrap_err(),
-            StatusCode::SERVICE_UNAVAILABLE
+            server_info.try_admit().unwrap_err(),
+            ConcurrencyLimitReached
         );
 
-        drop(permit);
-        assert!(server_info.try_acquire().unwrap().is_some());
+        drop(slot);
+        assert!(server_info.try_admit().is_ok());
     }
 }
