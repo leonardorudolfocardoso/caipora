@@ -18,8 +18,6 @@ COPY examples examples
 RUN cargo build --release --locked && cargo build --release --locked --examples
 
 FROM debian:bookworm-slim
-ARG GIT_REV=unknown
-LABEL caipora.git-rev=$GIT_REV
 RUN apt-get update && apt-get install -y --no-install-recommends curl iproute2 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/cargo/bin/oha /usr/local/bin/
@@ -27,3 +25,5 @@ COPY --from=build /src/target/release/caipora /usr/local/bin/
 COPY --from=build /src/target/release/examples/wire-capture-server \
                   /src/target/release/examples/fast-server \
                   /src/target/release/examples/unstable-server /usr/local/bin/
+ARG GIT_REV=unknown
+LABEL caipora.git-rev=$GIT_REV
