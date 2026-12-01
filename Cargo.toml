@@ -17,4 +17,4 @@ rmcp = { version = "3", features = [
     "transport-streamable-http-server",
 ] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }

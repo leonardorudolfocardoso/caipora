@@ -1,7 +1,7 @@
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::Request,
+    extract::{Request, State},
     http::{
         StatusCode,
         header::{HOST, TRANSFER_ENCODING},
@@ -14,10 +14,14 @@ use http_body::{Body as HttpBody, Frame};
 use hyper_util::rt::TokioIo;
 use std::{
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Instant,
 };
-use tokio::net::TcpStream;
+use tokio::{
+    net::TcpStream,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 
 /// Aborts the background task actually driving the upstream connection when
 /// dropped - whether that's because the exchange finished normally, or
@@ -38,6 +42,7 @@ impl Drop for ConnGuard {
 struct CancelOnDrop<B> {
     inner: B,
     _guard: ConnGuard,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl<B> HttpBody for CancelOnDrop<B>
@@ -56,30 +61,115 @@ where
     }
 }
 
-/// Explicit routing table, keyed by tool name. `echo` exists on both
-/// wire-capture-server and fast-server; wire-capture-server wins the
-/// collision, which makes fast-server's own `echo` unreachable through
-/// the gateway (reachable only by calling fast-server directly).
-fn upstream_for(tool_name: &str) -> Option<&'static str> {
-    match tool_name {
-        "echo" => Some("http://127.0.0.1:8000/mcp"),
-        "add" | "server_info" => Some("http://127.0.0.1:8001/mcp"),
-        "sleep" => Some("http://127.0.0.1:8002/mcp"),
-        _ => None,
+#[derive(Clone)]
+struct Upstream {
+    name: &'static str,
+    uri: &'static str,
+    limit: Option<Arc<Semaphore>>,
+}
+
+impl Upstream {
+    fn try_acquire(&self) -> Result<Option<OwnedSemaphorePermit>, StatusCode> {
+        self.limit
+            .as_ref()
+            .map(|sem| {
+                sem.clone().try_acquire_owned().map_err(|_| {
+                    println!(
+                        "rejected {} ({}): concurrency limit reached",
+                        self.name, self.uri
+                    );
+                    StatusCode::SERVICE_UNAVAILABLE
+                })
+            })
+            .transpose()
     }
 }
 
-async fn handle_mcp(req: Request) -> Result<Response, StatusCode> {
+fn parse_limit_value(var_name: &str, raw: &str) -> Result<usize, String> {
+    let value: usize = raw
+        .parse()
+        .map_err(|e| format!("{var_name}={raw:?} is not a valid positive integer: {e}"))?;
+    if value == 0 {
+        return Err(format!("{var_name} must be at least 1, got 0"));
+    }
+    Ok(value)
+}
+
+fn parse_limit(var_name: &str) -> Option<Arc<Semaphore>> {
+    match std::env::var(var_name) {
+        Ok(raw) => {
+            let permits = parse_limit_value(var_name, &raw)
+                .unwrap_or_else(|msg| panic!("invalid concurrency limit: {msg}"));
+            Some(Arc::new(Semaphore::new(permits)))
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            panic!("invalid concurrency limit: {var_name} is not valid UTF-8")
+        }
+    }
+}
+
+fn format_limit(limit: &Option<Arc<Semaphore>>) -> String {
+    match limit {
+        Some(sem) => sem.available_permits().to_string(),
+        None => "unbounded".to_string(),
+    }
+}
+
+fn upstreams() -> Vec<Upstream> {
+    let wire_capture_limit = parse_limit("CAIPORA_LIMIT_WIRE_CAPTURE");
+    let fast_limit = parse_limit("CAIPORA_LIMIT_FAST");
+    let unstable_limit = parse_limit("CAIPORA_LIMIT_UNSTABLE");
+
+    println!(
+        "concurrency limits: wire-capture={}, fast={}, unstable={}",
+        format_limit(&wire_capture_limit),
+        format_limit(&fast_limit),
+        format_limit(&unstable_limit),
+    );
+
+    vec![
+        Upstream {
+            name: "echo",
+            uri: "http://127.0.0.1:8000/mcp",
+            limit: wire_capture_limit,
+        },
+        Upstream {
+            name: "add",
+            uri: "http://127.0.0.1:8001/mcp",
+            limit: fast_limit.clone(),
+        },
+        Upstream {
+            name: "server_info",
+            uri: "http://127.0.0.1:8001/mcp",
+            limit: fast_limit,
+        },
+        Upstream {
+            name: "sleep",
+            uri: "http://127.0.0.1:8002/mcp",
+            limit: unstable_limit,
+        },
+    ]
+}
+
+async fn handle_mcp(State(state): State<AppState>, req: Request) -> Result<Response, StatusCode> {
     let (parts, body) = req.into_parts();
 
     println!("received {} {}", parts.method, parts.uri);
 
-    let upstream_uri = parts
+    let mcp_name = parts
         .headers
         .get("mcp-name")
         .and_then(|value| value.to_str().ok())
-        .and_then(upstream_for)
         .ok_or(StatusCode::BAD_REQUEST)?;
+
+    let upstream = state
+        .upstreams
+        .iter()
+        .find(|upstream| upstream.name == mcp_name)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+
+    let perm = upstream.try_acquire()?;
 
     let upstream_req = parts
         .headers
@@ -88,25 +178,25 @@ async fn handle_mcp(req: Request) -> Result<Response, StatusCode> {
         .fold(
             axum::http::Request::builder()
                 .method(parts.method.clone())
-                .uri(upstream_uri),
+                .uri(upstream.uri),
             |builder, (name, value)| builder.header(name, value),
         )
         .body(body)
         .expect("upstream request is always well-formed");
 
-    let uri: axum::http::Uri = upstream_uri.parse().expect("upstream URI is valid");
+    let uri: axum::http::Uri = upstream.uri.parse().expect("upstream URI is valid");
     let host = uri.host().expect("upstream URI has a host");
     let port = uri.port_u16().unwrap_or(80);
 
     let stream = TcpStream::connect((host, port)).await.map_err(|e| {
-        println!("connect to {upstream_uri} failed: {e}");
+        println!("connect to {} failed: {e}", upstream.uri);
         StatusCode::BAD_GATEWAY
     })?;
 
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|e| {
-            println!("handshake with {upstream_uri} failed: {e}");
+            println!("handshake with {} failed: {e}", upstream.uri);
             StatusCode::BAD_GATEWAY
         })?;
 
@@ -119,7 +209,7 @@ async fn handle_mcp(req: Request) -> Result<Response, StatusCode> {
 
     let start = Instant::now();
     let upstream_resp = sender.send_request(upstream_req).await.map_err(|e| {
-        println!("request to {upstream_uri} failed: {e}");
+        println!("request to {} failed: {e}", upstream.uri);
         StatusCode::BAD_GATEWAY
     })?;
 
@@ -129,7 +219,7 @@ async fn handle_mcp(req: Request) -> Result<Response, StatusCode> {
     println!(
         "forwarded {} {} -> {} in {:?}",
         parts.method,
-        upstream_uri,
+        upstream.uri,
         status,
         start.elapsed()
     );
@@ -137,6 +227,7 @@ async fn handle_mcp(req: Request) -> Result<Response, StatusCode> {
     let response_body = CancelOnDrop {
         inner: upstream_resp.into_body(),
         _guard: guard,
+        _permit: perm,
     };
 
     let response = headers
@@ -151,9 +242,19 @@ async fn handle_mcp(req: Request) -> Result<Response, StatusCode> {
     Ok(response)
 }
 
+#[derive(Clone)]
+struct AppState {
+    upstreams: Arc<[Upstream]>,
+}
+
 #[tokio::main]
 async fn main() {
-    let app = Router::new().route("/mcp", post(handle_mcp));
+    let state = AppState {
+        upstreams: upstreams().into(),
+    };
+    let app = Router::new()
+        .route("/mcp", post(handle_mcp))
+        .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
         .await
@@ -166,4 +267,59 @@ async fn main() {
 
     println!("Caipora gateway listening on http://127.0.0.1:8080/mcp");
     axum::serve(listener, app).await.expect("server error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_limit_value_accepts_positive_integers() {
+        assert_eq!(parse_limit_value("CAIPORA_LIMIT_FAST", "1"), Ok(1));
+        assert_eq!(parse_limit_value("CAIPORA_LIMIT_FAST", "128"), Ok(128));
+    }
+
+    #[test]
+    fn parse_limit_value_rejects_zero_and_non_numeric() {
+        assert!(parse_limit_value("CAIPORA_LIMIT_UNSTABLE", "0").is_err());
+        assert!(parse_limit_value("CAIPORA_LIMIT_UNSTABLE", "-4").is_err());
+        assert!(parse_limit_value("CAIPORA_LIMIT_UNSTABLE", "16s").is_err());
+        assert!(parse_limit_value("CAIPORA_LIMIT_UNSTABLE", "").is_err());
+    }
+
+    #[test]
+    fn unbounded_upstream_always_acquires_none() {
+        let upstream = Upstream {
+            name: "sleep",
+            uri: "http://127.0.0.1:8002/mcp",
+            limit: None,
+        };
+        assert!(upstream.try_acquire().unwrap().is_none());
+    }
+
+    #[test]
+    fn bounded_upstream_rejects_when_full_and_recovers_on_drop() {
+        let shared = Some(Arc::new(Semaphore::new(1)));
+        let add = Upstream {
+            name: "add",
+            uri: "http://127.0.0.1:8001/mcp",
+            limit: shared.clone(),
+        };
+        let server_info = Upstream {
+            name: "server_info",
+            uri: "http://127.0.0.1:8001/mcp",
+            limit: shared,
+        };
+
+        let permit = add.try_acquire().unwrap();
+        assert!(permit.is_some());
+        // Both tools target fast-server and share the same semaphore.
+        assert_eq!(
+            server_info.try_acquire().unwrap_err(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        drop(permit);
+        assert!(server_info.try_acquire().unwrap().is_some());
+    }
 }
