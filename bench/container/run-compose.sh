@@ -5,7 +5,9 @@
 #   bench/container/run-compose.sh <scenario> <run-id>
 # Takes the same parameter variables as bench/load/run.sh (HEALTHY_RATE,
 # DURATION, SLOW_RATE, ...). Caps for the gateway alone: GATEWAY_CPUS=2
-# GATEWAY_MEM=512m. GIT_REV defaults to the image's revision label.
+# GATEWAY_MEM=512m. Optional per-upstream concurrency limits:
+# CAIPORA_LIMIT_WIRE_CAPTURE, CAIPORA_LIMIT_FAST, CAIPORA_LIMIT_UNSTABLE.
+# GIT_REV defaults to the image's revision label.
 set -euo pipefail
 
 SCENARIO=${1:?usage: run-compose.sh <scenario> <run-id>}

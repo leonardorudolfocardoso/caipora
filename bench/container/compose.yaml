@@ -25,6 +25,12 @@ services:
     # and GATEWAY_MEM (e.g. 512m) in the environment of run-compose.sh.
     cpus: ${GATEWAY_CPUS:-0}
     mem_limit: ${GATEWAY_MEM:-0}
+    # Optional per-upstream concurrency limits (bare names pass through only
+    # when set on the host, leaving them unset/unbounded otherwise).
+    environment:
+      - CAIPORA_LIMIT_WIRE_CAPTURE
+      - CAIPORA_LIMIT_FAST
+      - CAIPORA_LIMIT_UNSTABLE
 
   wire-capture:
     <<: *bench
