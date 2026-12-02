@@ -8,6 +8,7 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame};
+use hyper::Version;
 use hyper_util::rt::TokioIo;
 use std::{
     pin::Pin,
@@ -53,6 +54,14 @@ where
         let this = self.get_mut();
         Pin::new(&mut this.inner).poll_frame(cx)
     }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 #[derive(Debug)]
@@ -94,23 +103,17 @@ impl Upstream {
             .try_admit()
             .map_err(|_| UpstreamError::LimitReached)?;
 
-        let (parts, body) = req.into_parts();
-        let upstream_req = parts
-            .headers
-            .iter()
-            .filter(|(name, _)| *name != HOST)
-            .fold(
-                axum::http::Request::builder()
-                    .method(parts.method)
-                    .uri(self.uri),
-                |builder, (name, value)| builder.header(name, value),
-            )
-            .body(body)
-            .expect("upstream request is always well-formed");
-
         let uri: axum::http::Uri = self.uri.parse().expect("upstream URI is valid");
         let host = uri.host().expect("upstream URI has a host");
         let port = uri.port_u16().unwrap_or(80);
+
+        let (mut parts, body) = req.into_parts();
+        parts.uri = uri.clone();
+        parts.version = Version::HTTP_11;
+        parts.headers.remove(HOST);
+        parts.extensions.clear();
+
+        let upstream_req = Request::from_parts(parts, body);
 
         let stream = TcpStream::connect((host, port))
             .await
@@ -132,24 +135,16 @@ impl Upstream {
             .await
             .map_err(UpstreamError::Request)?;
 
-        let status = upstream_resp.status();
-        let headers = upstream_resp.headers().clone();
-
+        let (mut parts, body) = upstream_resp.into_parts();
+        parts.headers.remove(TRANSFER_ENCODING);
         let response_body = UpstreamBody {
-            inner: upstream_resp.into_body(),
+            inner: body,
             _guard: guard,
             _permit: permit,
         };
 
-        let response = headers
-            .iter()
-            .filter(|(name, _)| *name != TRANSFER_ENCODING)
-            .fold(
-                Response::builder().status(status),
-                |builder, (name, value)| builder.header(name, value),
-            )
-            .body(Body::new(response_body))
-            .expect("upstream response is always well-formed");
+        let response = Response::from_parts(parts, Body::new(response_body));
+
         Ok(response)
     }
 }
@@ -241,5 +236,26 @@ mod tests {
 
         assert!(gate.try_admit().is_ok());
         assert!(rx.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn upstream_body_forwards_end_stream_and_size_hint() {
+        let gate = AdmissionGate::Unbounded;
+
+        let empty = UpstreamBody {
+            inner: Body::empty(),
+            _guard: ConnGuard(tokio::spawn(async {})),
+            _permit: gate.try_admit().unwrap(),
+        };
+        assert!(empty.is_end_stream());
+        assert_eq!(empty.size_hint().exact(), Some(0));
+
+        let payload = UpstreamBody {
+            inner: Body::from("hello"),
+            _guard: ConnGuard(tokio::spawn(async {})),
+            _permit: gate.try_admit().unwrap(),
+        };
+        assert!(!payload.is_end_stream());
+        assert_eq!(payload.size_hint().exact(), Some(5));
     }
 }
