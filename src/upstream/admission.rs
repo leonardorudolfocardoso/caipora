@@ -1,4 +1,4 @@
-use std::{fmt, sync::Arc};
+use std::{fmt, num::NonZeroUsize, sync::Arc};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Represents an admitted in-flight request held against an [`AdmissionGate`].
@@ -12,15 +12,21 @@ pub(super) struct AdmissionPermit {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ConcurrencyLimitReached;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) enum AdmissionGate {
     Unbounded,
-    Bounded(Arc<Semaphore>),
+    Bounded {
+        semaphore: Arc<Semaphore>,
+        limit: NonZeroUsize,
+    },
 }
 
 impl AdmissionGate {
-    pub(super) fn bounded(max_in_flight: usize) -> Self {
-        Self::Bounded(Arc::new(Semaphore::new(max_in_flight)))
+    pub(super) fn bounded(limit: NonZeroUsize) -> Self {
+        Self::Bounded {
+            semaphore: Arc::new(Semaphore::new(limit.get())),
+            limit,
+        }
     }
 
     /// Builds an `AdmissionGate` from the `var_name` environment variable.
@@ -49,8 +55,9 @@ impl AdmissionGate {
     pub(super) fn try_admit(&self) -> Result<AdmissionPermit, ConcurrencyLimitReached> {
         let permit = match self {
             Self::Unbounded => None,
-            Self::Bounded(sem) => Some(
-                sem.clone()
+            Self::Bounded { semaphore, .. } => Some(
+                semaphore
+                    .clone()
                     .try_acquire_owned()
                     .map_err(|_| ConcurrencyLimitReached)?,
             ),
@@ -63,29 +70,30 @@ impl fmt::Display for AdmissionGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unbounded => f.write_str("unbounded"),
-            Self::Bounded(sem) => write!(f, "{}", sem.available_permits()),
+            Self::Bounded { limit, .. } => write!(f, "{limit}"),
         }
     }
 }
 
-fn parse_limit_value(var_name: &str, raw: &str) -> Result<usize, String> {
+fn parse_limit_value(var_name: &str, raw: &str) -> Result<NonZeroUsize, String> {
     let value: usize = raw
         .parse()
         .map_err(|e| format!("{var_name}={raw:?} is not a valid positive integer: {e}"))?;
-    if value == 0 {
-        return Err(format!("{var_name} must be at least 1, got 0"));
-    }
-    Ok(value)
+    NonZeroUsize::new(value).ok_or_else(|| format!("{var_name} must be at least 1, got 0"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn nz(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).expect("test limit must be non-zero")
+    }
+
     #[test]
     fn parse_limit_value_accepts_positive_integers() {
-        assert_eq!(parse_limit_value("CAIPORA_LIMIT_FAST", "1"), Ok(1));
-        assert_eq!(parse_limit_value("CAIPORA_LIMIT_FAST", "128"), Ok(128));
+        assert_eq!(parse_limit_value("CAIPORA_LIMIT_FAST", "1"), Ok(nz(1)));
+        assert_eq!(parse_limit_value("CAIPORA_LIMIT_FAST", "128"), Ok(nz(128)));
     }
 
     #[test]
@@ -107,7 +115,7 @@ mod tests {
 
     #[test]
     fn bounded_gate_enforces_capacity_and_recovers_on_drop() {
-        let gate = AdmissionGate::bounded(2);
+        let gate = AdmissionGate::bounded(nz(2));
 
         let first = gate.try_admit().unwrap();
         let second = gate.try_admit().unwrap();
@@ -124,7 +132,7 @@ mod tests {
 
     #[test]
     fn cloned_gate_shares_capacity() {
-        let gate_a = AdmissionGate::bounded(1);
+        let gate_a = AdmissionGate::bounded(nz(1));
         let gate_b = gate_a.clone();
 
         let permit = gate_a.try_admit().unwrap();
@@ -137,6 +145,12 @@ mod tests {
     #[test]
     fn display_formats_unbounded_and_bounded_limits() {
         assert_eq!(AdmissionGate::Unbounded.to_string(), "unbounded");
-        assert_eq!(AdmissionGate::bounded(16).to_string(), "16");
+
+        let gate = AdmissionGate::bounded(nz(2));
+        assert_eq!(gate.to_string(), "2");
+
+        let _first = gate.try_admit().unwrap();
+        let _second = gate.try_admit().unwrap();
+        assert_eq!(gate.to_string(), "2");
     }
 }

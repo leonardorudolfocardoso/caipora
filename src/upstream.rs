@@ -72,7 +72,7 @@ pub enum UpstreamError {
     Request(hyper::Error),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Upstream {
     name: &'static str,
     uri: &'static str,
@@ -185,10 +185,11 @@ pub fn upstreams() -> Vec<Upstream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroUsize;
 
     #[tokio::test]
     async fn forward_rejects_when_shared_gate_is_full() {
-        let shared = AdmissionGate::bounded(1);
+        let shared = AdmissionGate::bounded(NonZeroUsize::MIN);
         let add = Upstream {
             name: "add",
             uri: "http://127.0.0.1:8001/mcp",
@@ -215,7 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_upstream_body_releases_permit_and_aborts_conn_guard() {
-        let gate = AdmissionGate::bounded(1);
+        let gate = AdmissionGate::bounded(NonZeroUsize::MIN);
         let permit = gate.try_admit().unwrap();
 
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
