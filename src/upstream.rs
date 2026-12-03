@@ -4,14 +4,20 @@ use admission::{AdmissionGate, AdmissionPermit};
 use axum::{
     body::{Body, Bytes},
     extract::Request,
-    http::header::{HOST, TRANSFER_ENCODING},
+    http::{
+        Version,
+        header::{HOST, TRANSFER_ENCODING},
+        uri::{InvalidUri, Scheme, Uri},
+    },
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame};
-use hyper::Version;
 use hyper_util::rt::TokioIo;
 use std::{
+    error::Error,
+    fmt,
     pin::Pin,
+    str::FromStr,
     task::{Context, Poll},
 };
 use tokio::net::TcpStream;
@@ -65,6 +71,99 @@ where
 }
 
 #[derive(Debug)]
+pub enum UpstreamUriError {
+    InvalidUri(InvalidUri),
+    MissingScheme,
+    UnsupportedScheme(String),
+    MissingHost,
+}
+
+impl fmt::Display for UpstreamUriError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUri(err) => write!(f, "invalid upstream URI: {err}"),
+            Self::MissingScheme => f.write_str("upstream URI is missing a scheme"),
+            Self::UnsupportedScheme(scheme) => {
+                write!(
+                    f,
+                    "unsupported upstream URI scheme {scheme:?}; expected \"http\""
+                )
+            }
+            Self::MissingHost => f.write_str("upstream URI is missing a host"),
+        }
+    }
+}
+
+impl Error for UpstreamUriError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::InvalidUri(err) => Some(err),
+            Self::MissingScheme | Self::UnsupportedScheme(_) | Self::MissingHost => None,
+        }
+    }
+}
+
+/// Validated `http://` upstream endpoint parsed once at construction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamUri {
+    uri: Uri,
+    port: u16,
+}
+
+impl UpstreamUri {
+    /// Parses and validates an `http://` upstream URI with a non-empty host.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamUriError`] if `raw` is not a valid URI, lacks a
+    /// scheme, uses a scheme other than `http`, or has no host.
+    pub fn parse(raw: impl AsRef<str>) -> Result<Self, UpstreamUriError> {
+        let uri: Uri = raw.as_ref().parse().map_err(UpstreamUriError::InvalidUri)?;
+        match uri.scheme() {
+            Some(scheme) if *scheme == Scheme::HTTP => {}
+            Some(scheme) => {
+                return Err(UpstreamUriError::UnsupportedScheme(scheme.to_string()));
+            }
+            None => return Err(UpstreamUriError::MissingScheme),
+        }
+        let host = uri.host().ok_or(UpstreamUriError::MissingHost)?;
+        if host.is_empty() {
+            return Err(UpstreamUriError::MissingHost);
+        }
+        let port = uri.port_u16().unwrap_or(80);
+        Ok(Self { uri, port })
+    }
+
+    pub fn host(&self) -> &str {
+        self.uri
+            .host()
+            .expect("UpstreamUri guarantees a non-empty host")
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn as_http_uri(&self) -> &Uri {
+        &self.uri
+    }
+}
+
+impl FromStr for UpstreamUri {
+    type Err = UpstreamUriError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for UpstreamUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.uri.fmt(f)
+    }
+}
+
+#[derive(Debug)]
 pub enum UpstreamError {
     LimitReached,
     Connect(std::io::Error),
@@ -72,10 +171,32 @@ pub enum UpstreamError {
     Request(hyper::Error),
 }
 
+impl fmt::Display for UpstreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LimitReached => f.write_str("concurrency limit reached"),
+            Self::Connect(err) => write!(f, "connect failed: {err}"),
+            Self::Handshake(err) => write!(f, "HTTP/1 handshake failed: {err}"),
+            Self::Request(err) => write!(f, "request failed: {err}"),
+        }
+    }
+}
+
+impl Error for UpstreamError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::LimitReached => None,
+            Self::Connect(err) => Some(err),
+            Self::Handshake(err) => Some(err),
+            Self::Request(err) => Some(err),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Upstream {
     name: &'static str,
-    uri: &'static str,
+    uri: UpstreamUri,
     gate: AdmissionGate,
 }
 
@@ -84,8 +205,8 @@ impl Upstream {
         self.name
     }
 
-    pub fn uri(&self) -> &str {
-        self.uri
+    pub fn uri(&self) -> &UpstreamUri {
+        &self.uri
     }
 
     /// Admits and forwards an HTTP request to this upstream over a dedicated
@@ -103,19 +224,15 @@ impl Upstream {
             .try_admit()
             .map_err(|_| UpstreamError::LimitReached)?;
 
-        let uri: axum::http::Uri = self.uri.parse().expect("upstream URI is valid");
-        let host = uri.host().expect("upstream URI has a host");
-        let port = uri.port_u16().unwrap_or(80);
-
         let (mut parts, body) = req.into_parts();
-        parts.uri = uri.clone();
+        parts.uri = self.uri.as_http_uri().clone();
         parts.version = Version::HTTP_11;
         parts.headers.remove(HOST);
         parts.extensions.clear();
 
         let upstream_req = Request::from_parts(parts, body);
 
-        let stream = TcpStream::connect((host, port))
+        let stream = TcpStream::connect((self.uri.host(), self.uri.port()))
             .await
             .map_err(UpstreamError::Connect)?;
 
@@ -126,8 +243,11 @@ impl Upstream {
         // Lives as a local for now, covering disconnect while we wait below for
         // the response; moved into the response body further down, covering
         // disconnect during response streaming instead.
+        let conn_uri = self.uri.clone();
         let guard = ConnGuard(tokio::spawn(async move {
-            let _ = conn.await;
+            if let Err(err) = conn.await {
+                eprintln!("upstream connection to {conn_uri} failed: {err}");
+            }
         }));
 
         let upstream_resp = sender
@@ -158,25 +278,30 @@ pub fn upstreams() -> Vec<Upstream> {
         "concurrency limits: wire-capture={wire_capture_gate}, fast={fast_gate}, unstable={unstable_gate}"
     );
 
+    let fast_uri = UpstreamUri::parse("http://127.0.0.1:8001/mcp")
+        .expect("hardcoded fast upstream URI is valid");
+
     vec![
         Upstream {
             name: "echo",
-            uri: "http://127.0.0.1:8000/mcp",
+            uri: UpstreamUri::parse("http://127.0.0.1:8000/mcp")
+                .expect("hardcoded wire-capture upstream URI is valid"),
             gate: wire_capture_gate,
         },
         Upstream {
             name: "add",
-            uri: "http://127.0.0.1:8001/mcp",
+            uri: fast_uri.clone(),
             gate: fast_gate.clone(),
         },
         Upstream {
             name: "server_info",
-            uri: "http://127.0.0.1:8001/mcp",
+            uri: fast_uri,
             gate: fast_gate,
         },
         Upstream {
             name: "sleep",
-            uri: "http://127.0.0.1:8002/mcp",
+            uri: UpstreamUri::parse("http://127.0.0.1:8002/mcp")
+                .expect("hardcoded unstable upstream URI is valid"),
             gate: unstable_gate,
         },
     ]
@@ -185,24 +310,80 @@ pub fn upstreams() -> Vec<Upstream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Router, http::StatusCode, routing::post};
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn upstream_uri_accepts_valid_http_uris() {
+        let with_port: UpstreamUri = "http://127.0.0.1:8001/mcp".parse().unwrap();
+        assert_eq!(with_port.host(), "127.0.0.1");
+        assert_eq!(with_port.port(), 8001);
+        assert_eq!(with_port.to_string(), "http://127.0.0.1:8001/mcp");
+
+        let default_port = UpstreamUri::parse("HTTP://fast-server/mcp").unwrap();
+        assert_eq!(default_port.host(), "fast-server");
+        assert_eq!(default_port.port(), 80);
+    }
+
+    #[test]
+    fn upstream_uri_rejects_invalid_or_unsupported_uris() {
+        assert!(matches!(
+            UpstreamUri::parse("not a uri"),
+            Err(UpstreamUriError::InvalidUri(_))
+        ));
+        assert!(matches!(
+            UpstreamUri::parse("http:///mcp"),
+            Err(UpstreamUriError::InvalidUri(_))
+        ));
+        assert!(matches!(
+            UpstreamUri::parse("http://:8001/mcp"),
+            Err(UpstreamUriError::MissingHost)
+        ));
+        assert!(matches!(
+            UpstreamUri::parse("/mcp"),
+            Err(UpstreamUriError::MissingScheme)
+        ));
+        assert!(matches!(
+            UpstreamUri::parse("127.0.0.1:8001"),
+            Err(UpstreamUriError::MissingScheme)
+        ));
+        assert!(matches!(
+            UpstreamUri::parse("https://127.0.0.1:8443/mcp"),
+            Err(UpstreamUriError::UnsupportedScheme(scheme)) if scheme == "https"
+        ));
+    }
+
+    #[test]
+    fn upstream_error_formats_and_exposes_source() {
+        let limit = UpstreamError::LimitReached;
+        assert_eq!(limit.to_string(), "concurrency limit reached");
+        assert!(limit.source().is_none());
+
+        let connect = UpstreamError::Connect(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ));
+        assert!(connect.to_string().contains("connect failed"));
+        assert!(connect.source().is_some());
+    }
 
     #[tokio::test]
     async fn forward_rejects_when_shared_gate_is_full() {
         let shared = AdmissionGate::bounded(NonZeroUsize::MIN);
+        let uri = UpstreamUri::parse("http://127.0.0.1:8001/mcp").unwrap();
         let add = Upstream {
             name: "add",
-            uri: "http://127.0.0.1:8001/mcp",
+            uri: uri.clone(),
             gate: shared.clone(),
         };
         let server_info = Upstream {
             name: "server_info",
-            uri: "http://127.0.0.1:8001/mcp",
+            uri,
             gate: shared,
         };
 
         assert_eq!(add.name(), "add");
-        assert_eq!(add.uri(), "http://127.0.0.1:8001/mcp");
+        assert_eq!(add.uri().to_string(), "http://127.0.0.1:8001/mcp");
 
         let _permit = add.gate.try_admit().unwrap();
         // Both tools target fast-server and share the same gate; rejection
@@ -212,6 +393,62 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, UpstreamError::LimitReached));
+    }
+
+    #[tokio::test]
+    async fn forward_strips_host_proxies_response_and_releases_permit_with_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Router::new().route(
+            "/upstream-mcp",
+            post(|req: Request| async move {
+                assert!(req.headers().get(HOST).is_none());
+                assert_eq!(req.headers().get("x-client-header").unwrap(), "preserved");
+
+                let body = axum::body::to_bytes(req.into_body(), 1024).await.unwrap();
+                Response::builder()
+                    .status(StatusCode::CREATED)
+                    .header("x-upstream-header", "from-upstream")
+                    .body(Body::from(body))
+                    .unwrap()
+            }),
+        );
+
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let gate = AdmissionGate::bounded(NonZeroUsize::MIN);
+        let upstream = Upstream {
+            name: "echo",
+            uri: UpstreamUri::parse(format!("http://{addr}/upstream-mcp")).unwrap(),
+            gate: gate.clone(),
+        };
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(HOST, "gateway.local:8080")
+            .header("x-client-header", "preserved")
+            .body(Body::from("ping"))
+            .unwrap();
+
+        let resp = upstream.forward(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            resp.headers().get("x-upstream-header").unwrap(),
+            "from-upstream"
+        );
+        assert!(resp.headers().get(TRANSFER_ENCODING).is_none());
+        // Permit stays held until the response body is consumed/dropped.
+        assert!(gate.try_admit().is_err());
+
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"ping"));
+        assert!(gate.try_admit().is_ok());
+
+        server.abort();
     }
 
     #[tokio::test]

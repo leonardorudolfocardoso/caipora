@@ -26,26 +26,17 @@ async fn handle_mcp(State(state): State<AppState>, req: Request) -> Result<Respo
         .ok_or(StatusCode::BAD_REQUEST)?;
 
     let start = Instant::now();
-    let response = upstream.forward(req).await.map_err(|err| match err {
-        UpstreamError::LimitReached => {
-            println!(
-                "rejected {} ({}): concurrency limit reached",
-                upstream.name(),
-                upstream.uri()
-            );
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-        UpstreamError::Connect(e) => {
-            println!("connect to {} failed: {e}", upstream.uri());
-            StatusCode::BAD_GATEWAY
-        }
-        UpstreamError::Handshake(e) => {
-            println!("handshake with {} failed: {e}", upstream.uri());
-            StatusCode::BAD_GATEWAY
-        }
-        UpstreamError::Request(e) => {
-            println!("request to {} failed: {e}", upstream.uri());
-            StatusCode::BAD_GATEWAY
+    let response = upstream.forward(req).await.map_err(|err| {
+        println!(
+            "upstream {} ({}) failed: {err}",
+            upstream.name(),
+            upstream.uri()
+        );
+        match err {
+            UpstreamError::LimitReached => StatusCode::SERVICE_UNAVAILABLE,
+            UpstreamError::Connect(_) | UpstreamError::Handshake(_) | UpstreamError::Request(_) => {
+                StatusCode::BAD_GATEWAY
+            }
         }
     })?;
 
