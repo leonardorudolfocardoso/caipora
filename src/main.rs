@@ -6,21 +6,13 @@ use axum::{
     routing::post,
     serve::ListenerExt,
 };
-use caipora::upstream::{AdmissionGate, LimitParseError, Upstream, UpstreamError, UpstreamUri};
-use std::{process::ExitCode, sync::Arc, time::Instant};
+use caipora::{
+    router::RouteTable,
+    upstream::{AdmissionGate, LimitParseError, Upstream, UpstreamError, UpstreamUri},
+};
+use std::{process::ExitCode, time::Instant};
 
-#[derive(Clone)]
-struct Route {
-    name: &'static str,
-    upstream: Upstream,
-}
-
-#[derive(Clone)]
-struct AppState {
-    routes: Arc<[Route]>,
-}
-
-fn build_routes() -> Result<Vec<Route>, LimitParseError> {
+fn build_routes() -> Result<RouteTable, LimitParseError> {
     let wire_capture_gate = AdmissionGate::from_env("CAIPORA_LIMIT_WIRE_CAPTURE")?;
     let fast_gate = AdmissionGate::from_env("CAIPORA_LIMIT_FAST")?;
     let unstable_gate = AdmissionGate::from_env("CAIPORA_LIMIT_UNSTABLE")?;
@@ -45,49 +37,33 @@ fn build_routes() -> Result<Vec<Route>, LimitParseError> {
         unstable_gate,
     );
 
-    Ok(vec![
-        Route {
-            name: "echo",
-            upstream: wire_capture,
-        },
-        Route {
-            name: "add",
-            upstream: fast.clone(),
-        },
-        Route {
-            name: "server_info",
-            upstream: fast,
-        },
-        Route {
-            name: "sleep",
-            upstream: unstable,
-        },
+    Ok(RouteTable::from_routes([
+        ("echo", wire_capture),
+        ("add", fast.clone()),
+        ("server_info", fast),
+        ("sleep", unstable),
     ])
+    .expect("hardcoded route names are unique"))
 }
 
-async fn handle_mcp(State(state): State<AppState>, req: Request) -> Result<Response, StatusCode> {
+async fn handle_mcp(
+    State(routes): State<RouteTable>,
+    req: Request,
+) -> Result<Response, StatusCode> {
     let method = req.method().clone();
     println!("received {method} {}", req.uri());
 
-    let mcp_name = req
+    let mcp_header = req
         .headers()
         .get("mcp-name")
-        .and_then(|value| value.to_str().ok())
+        .cloned()
         .ok_or(StatusCode::BAD_REQUEST)?;
-
-    let route = state
-        .routes
-        .iter()
-        .find(|route| route.name == mcp_name)
-        .ok_or(StatusCode::BAD_REQUEST)?;
+    let mcp_name = mcp_header.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let upstream = routes.resolve(mcp_name).ok_or(StatusCode::BAD_REQUEST)?;
 
     let start = Instant::now();
-    let response = route.upstream.forward(req).await.map_err(|err| {
-        println!(
-            "upstream {} ({}) failed: {err}",
-            route.name,
-            route.upstream.uri()
-        );
+    let response = upstream.forward(req).await.map_err(|err| {
+        println!("upstream {mcp_name} ({}) failed: {err}", upstream.uri());
         match err {
             UpstreamError::LimitReached => StatusCode::SERVICE_UNAVAILABLE,
             UpstreamError::Connect(_) | UpstreamError::Handshake(_) | UpstreamError::Request(_) => {
@@ -99,7 +75,7 @@ async fn handle_mcp(State(state): State<AppState>, req: Request) -> Result<Respo
     println!(
         "forwarded {} {} -> {} in {:?}",
         method,
-        route.upstream.uri(),
+        upstream.uri(),
         response.status(),
         start.elapsed()
     );
@@ -117,12 +93,9 @@ async fn main() -> ExitCode {
         }
     };
 
-    let state = AppState {
-        routes: routes.into(),
-    };
     let app = Router::new()
         .route("/mcp", post(handle_mcp))
-        .with_state(state);
+        .with_state(routes);
 
     let listener = match tokio::net::TcpListener::bind("127.0.0.1:8080").await {
         Ok(listener) => listener.tap_io(|stream| {
