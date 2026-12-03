@@ -10,6 +10,9 @@ axum = "0.8"
 http-body = "1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
 rmcp = { version = "3", features = [
     "server",
     "macros",
@@ -17,4 +20,3 @@ rmcp = { version = "3", features = [
     "transport-streamable-http-server",
 ] }
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }

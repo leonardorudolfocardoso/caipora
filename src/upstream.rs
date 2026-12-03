@@ -232,16 +232,19 @@ impl Error for UpstreamError {
     }
 }
 
+/// An HTTP/1 upstream backend with its own concurrency admission gate.
+///
+/// Cloning an `Upstream` shares the underlying [`AdmissionGate`] capacity
+/// across all routes targeting the same backend.
 #[derive(Clone, Debug)]
 pub struct Upstream {
-    name: &'static str,
     uri: UpstreamUri,
     gate: AdmissionGate,
 }
 
 impl Upstream {
-    pub fn name(&self) -> &str {
-        self.name
+    pub fn new(uri: UpstreamUri, gate: AdmissionGate) -> Self {
+        Self { uri, gate }
     }
 
     pub fn uri(&self) -> &UpstreamUri {
@@ -306,47 +309,6 @@ impl Upstream {
 
         Ok(response)
     }
-}
-
-pub fn upstreams() -> Vec<Upstream> {
-    let wire_capture_gate = AdmissionGate::from_env("CAIPORA_LIMIT_WIRE_CAPTURE")
-        .unwrap_or_else(|err| panic!("invalid concurrency limit: {err}"));
-    let fast_gate = AdmissionGate::from_env("CAIPORA_LIMIT_FAST")
-        .unwrap_or_else(|err| panic!("invalid concurrency limit: {err}"));
-    let unstable_gate = AdmissionGate::from_env("CAIPORA_LIMIT_UNSTABLE")
-        .unwrap_or_else(|err| panic!("invalid concurrency limit: {err}"));
-
-    println!(
-        "concurrency limits: wire-capture={wire_capture_gate}, fast={fast_gate}, unstable={unstable_gate}"
-    );
-
-    let fast_uri = UpstreamUri::parse("http://127.0.0.1:8001/mcp")
-        .expect("hardcoded fast upstream URI is valid");
-
-    vec![
-        Upstream {
-            name: "echo",
-            uri: UpstreamUri::parse("http://127.0.0.1:8000/mcp")
-                .expect("hardcoded wire-capture upstream URI is valid"),
-            gate: wire_capture_gate,
-        },
-        Upstream {
-            name: "add",
-            uri: fast_uri.clone(),
-            gate: fast_gate.clone(),
-        },
-        Upstream {
-            name: "server_info",
-            uri: fast_uri,
-            gate: fast_gate,
-        },
-        Upstream {
-            name: "sleep",
-            uri: UpstreamUri::parse("http://127.0.0.1:8002/mcp")
-                .expect("hardcoded unstable upstream URI is valid"),
-            gate: unstable_gate,
-        },
-    ]
 }
 
 #[cfg(test)]
@@ -417,24 +379,15 @@ mod tests {
     async fn forward_rejects_when_shared_gate_is_full() {
         let shared = AdmissionGate::bounded(NonZeroUsize::MIN);
         let uri = UpstreamUri::parse("http://127.0.0.1:8001/mcp").unwrap();
-        let add = Upstream {
-            name: "add",
-            uri: uri.clone(),
-            gate: shared.clone(),
-        };
-        let server_info = Upstream {
-            name: "server_info",
-            uri,
-            gate: shared,
-        };
+        let first = Upstream::new(uri, shared);
+        let second = first.clone();
 
-        assert_eq!(add.name(), "add");
-        assert_eq!(add.uri().to_string(), "http://127.0.0.1:8001/mcp");
+        assert_eq!(first.uri().to_string(), "http://127.0.0.1:8001/mcp");
 
-        let _permit = add.gate.try_admit().unwrap();
-        // Both tools target fast-server and share the same gate; rejection
-        // happens before any network connection is attempted.
-        let err = server_info
+        let _permit = first.gate.try_admit().unwrap();
+        // Both handles target the same backend and share the same gate;
+        // rejection happens before any network connection is attempted.
+        let err = second
             .forward(Request::new(Body::empty()))
             .await
             .unwrap_err();
@@ -471,11 +424,10 @@ mod tests {
         });
 
         let gate = AdmissionGate::bounded(NonZeroUsize::MIN);
-        let upstream = Upstream {
-            name: "echo",
-            uri: UpstreamUri::parse(format!("http://{addr}/upstream-mcp")).unwrap(),
-            gate: gate.clone(),
-        };
+        let upstream = Upstream::new(
+            UpstreamUri::parse(format!("http://{addr}/upstream-mcp")).unwrap(),
+            gate.clone(),
+        );
 
         let req = Request::builder()
             .method("POST")
