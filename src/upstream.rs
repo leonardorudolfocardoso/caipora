@@ -1,6 +1,8 @@
 mod admission;
 
-use admission::{AdmissionGate, AdmissionPermit};
+pub use admission::{AdmissionGate, LimitParseError};
+
+use admission::AdmissionPermit;
 use axum::{
     body::{Body, Bytes},
     extract::Request,
@@ -307,9 +309,12 @@ impl Upstream {
 }
 
 pub fn upstreams() -> Vec<Upstream> {
-    let wire_capture_gate = AdmissionGate::from_env("CAIPORA_LIMIT_WIRE_CAPTURE");
-    let fast_gate = AdmissionGate::from_env("CAIPORA_LIMIT_FAST");
-    let unstable_gate = AdmissionGate::from_env("CAIPORA_LIMIT_UNSTABLE");
+    let wire_capture_gate = AdmissionGate::from_env("CAIPORA_LIMIT_WIRE_CAPTURE")
+        .unwrap_or_else(|err| panic!("invalid concurrency limit: {err}"));
+    let fast_gate = AdmissionGate::from_env("CAIPORA_LIMIT_FAST")
+        .unwrap_or_else(|err| panic!("invalid concurrency limit: {err}"));
+    let unstable_gate = AdmissionGate::from_env("CAIPORA_LIMIT_UNSTABLE")
+        .unwrap_or_else(|err| panic!("invalid concurrency limit: {err}"));
 
     println!(
         "concurrency limits: wire-capture={wire_capture_gate}, fast={fast_gate}, unstable={unstable_gate}"
@@ -524,7 +529,7 @@ mod tests {
 
     #[tokio::test]
     async fn upstream_body_forwards_end_stream_and_size_hint() {
-        let gate = AdmissionGate::Unbounded;
+        let gate = AdmissionGate::unbounded();
 
         let empty = UpstreamBody {
             inner: Body::empty(),
