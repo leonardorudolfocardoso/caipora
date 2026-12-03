@@ -5,9 +5,9 @@ use axum::{
     body::{Body, Bytes},
     extract::Request,
     http::{
-        Version,
-        header::{HOST, TRANSFER_ENCODING},
-        uri::{InvalidUri, Scheme, Uri},
+        HeaderValue, Version,
+        header::{HOST, InvalidHeaderValue, TRANSFER_ENCODING},
+        uri::{InvalidUri, PathAndQuery, Scheme, Uri},
     },
     response::Response,
 };
@@ -76,6 +76,7 @@ pub enum UpstreamUriError {
     MissingScheme,
     UnsupportedScheme(String),
     MissingHost,
+    InvalidHostHeader(InvalidHeaderValue),
 }
 
 impl fmt::Display for UpstreamUriError {
@@ -90,6 +91,7 @@ impl fmt::Display for UpstreamUriError {
                 )
             }
             Self::MissingHost => f.write_str("upstream URI is missing a host"),
+            Self::InvalidHostHeader(err) => write!(f, "invalid upstream Host header: {err}"),
         }
     }
 }
@@ -98,25 +100,35 @@ impl Error for UpstreamUriError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::InvalidUri(err) => Some(err),
+            Self::InvalidHostHeader(err) => Some(err),
             Self::MissingScheme | Self::UnsupportedScheme(_) | Self::MissingHost => None,
         }
     }
 }
 
+const DEFAULT_HTTP_PORT: u16 = 80;
+
 /// Validated `http://` upstream endpoint parsed once at construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamUri {
     uri: Uri,
+    origin_uri: Uri,
+    host_header: HeaderValue,
     port: u16,
 }
 
 impl UpstreamUri {
     /// Parses and validates an `http://` upstream URI with a non-empty host.
     ///
+    /// When the URI omits a port, [`Self::port`] defaults to `80` (the standard
+    /// HTTP port) while [`Self::host_header`] preserves the bare host without
+    /// `:80`. When no path is present, [`Self::origin_uri`] defaults to `/`.
+    ///
     /// # Errors
     ///
     /// Returns [`UpstreamUriError`] if `raw` is not a valid URI, lacks a
-    /// scheme, uses a scheme other than `http`, or has no host.
+    /// scheme, uses a scheme other than `http`, has no host, or cannot form a
+    /// valid HTTP `Host` header.
     pub fn parse(raw: impl AsRef<str>) -> Result<Self, UpstreamUriError> {
         let uri: Uri = raw.as_ref().parse().map_err(UpstreamUriError::InvalidUri)?;
         match uri.scheme() {
@@ -130,8 +142,24 @@ impl UpstreamUri {
         if host.is_empty() {
             return Err(UpstreamUriError::MissingHost);
         }
-        let port = uri.port_u16().unwrap_or(80);
-        Ok(Self { uri, port })
+        let port = uri.port_u16().unwrap_or(DEFAULT_HTTP_PORT);
+        let host_value = match uri.port_u16() {
+            Some(explicit_port) => format!("{host}:{explicit_port}"),
+            None => host.to_string(),
+        };
+        let host_header =
+            HeaderValue::from_str(&host_value).map_err(UpstreamUriError::InvalidHostHeader)?;
+        let origin_uri = Uri::from(
+            uri.path_and_query()
+                .cloned()
+                .unwrap_or_else(|| PathAndQuery::from_static("/")),
+        );
+        Ok(Self {
+            uri,
+            origin_uri,
+            host_header,
+            port,
+        })
     }
 
     pub fn host(&self) -> &str {
@@ -140,12 +168,21 @@ impl UpstreamUri {
             .expect("UpstreamUri guarantees a non-empty host")
     }
 
+    /// Returns the upstream TCP port, defaulting to `80` when omitted from the URI.
     pub fn port(&self) -> u16 {
         self.port
     }
 
     pub fn as_http_uri(&self) -> &Uri {
         &self.uri
+    }
+
+    pub fn origin_uri(&self) -> &Uri {
+        &self.origin_uri
+    }
+
+    pub fn host_header(&self) -> &HeaderValue {
+        &self.host_header
     }
 }
 
@@ -225,9 +262,9 @@ impl Upstream {
             .map_err(|_| UpstreamError::LimitReached)?;
 
         let (mut parts, body) = req.into_parts();
-        parts.uri = self.uri.as_http_uri().clone();
+        parts.uri = self.uri.origin_uri().clone();
         parts.version = Version::HTTP_11;
-        parts.headers.remove(HOST);
+        parts.headers.insert(HOST, self.uri.host_header().clone());
         parts.extensions.clear();
 
         let upstream_req = Request::from_parts(parts, body);
@@ -318,11 +355,15 @@ mod tests {
         let with_port: UpstreamUri = "http://127.0.0.1:8001/mcp".parse().unwrap();
         assert_eq!(with_port.host(), "127.0.0.1");
         assert_eq!(with_port.port(), 8001);
+        assert_eq!(with_port.origin_uri(), "/mcp");
+        assert_eq!(with_port.host_header(), "127.0.0.1:8001");
         assert_eq!(with_port.to_string(), "http://127.0.0.1:8001/mcp");
 
-        let default_port = UpstreamUri::parse("HTTP://fast-server/mcp").unwrap();
+        let default_port = UpstreamUri::parse("HTTP://fast-server").unwrap();
         assert_eq!(default_port.host(), "fast-server");
         assert_eq!(default_port.port(), 80);
+        assert_eq!(default_port.origin_uri(), "/");
+        assert_eq!(default_port.host_header(), "fast-server");
     }
 
     #[test]
@@ -396,22 +437,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forward_strips_host_proxies_response_and_releases_permit_with_body() {
+    async fn forward_rewrites_host_proxies_response_and_releases_permit_with_body() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let expected_host = addr.to_string();
 
         let app = Router::new().route(
             "/upstream-mcp",
-            post(|req: Request| async move {
-                assert!(req.headers().get(HOST).is_none());
-                assert_eq!(req.headers().get("x-client-header").unwrap(), "preserved");
+            post(move |req: Request| {
+                let expected_host = expected_host.clone();
+                async move {
+                    assert_eq!(req.uri(), "/upstream-mcp");
+                    assert_eq!(req.headers().get(HOST).unwrap(), expected_host.as_str());
+                    assert_eq!(req.headers().get("x-client-header").unwrap(), "preserved");
 
-                let body = axum::body::to_bytes(req.into_body(), 1024).await.unwrap();
-                Response::builder()
-                    .status(StatusCode::CREATED)
-                    .header("x-upstream-header", "from-upstream")
-                    .body(Body::from(body))
-                    .unwrap()
+                    let body = axum::body::to_bytes(req.into_body(), 1024).await.unwrap();
+                    Response::builder()
+                        .status(StatusCode::CREATED)
+                        .header("x-upstream-header", "from-upstream")
+                        .body(Body::from(body))
+                        .unwrap()
+                }
             }),
         );
 
